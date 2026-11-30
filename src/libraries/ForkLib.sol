@@ -8,8 +8,10 @@ import { IZoltar, IZoltarQuestionData } from "../interfaces/IZoltar.sol";
 import { ILituusRep } from "../interfaces/ILituusRep.sol";
 import { IReputationToken } from "../interfaces/IReputationToken.sol";
 import { ITokenDeployer } from "../interfaces/ITokenDeployer.sol";
+import { IQueryTokenizer } from "../interfaces/IQueryTokenizer.sol";
 import { Multiverse } from "../Multiverse.sol";
 import { MultiverseHelpers } from "./MultiverseHelpers.sol";
+import { LituusRepMath } from "./LituusRepMath.sol";
 
 /**
  * @title ForkLib
@@ -42,6 +44,7 @@ library ForkLib {
         mapping(uint248 universeId => mapping(uint256 queryId => Multiverse.QueryResolution)) storage queryResolutions,
         IZoltar zoltar,
         IZoltarQuestionData zoltarQuestionData,
+        IQueryTokenizer queryTokenizer,
         uint248 universeId,
         uint256 queryId
     ) external {
@@ -75,6 +78,14 @@ library ForkLib {
         uint256 zoltarQueryId = zoltarQuestionData.createQuestion(questionData, outcomes);
         if (zoltarQueryId == 0) revert Multiverse.ZoltarQueryCreationFailed();
 
+        // The forking query's fee and tips stay in the aggregates. Each child takes the fee out of the fee pool it
+        // copies at its spawn and pays the share earned to the first reporter of its own outcome (see
+        // _fundChildAndPayForkReporter). The tips cap covers the forking query's tips with the open queries' tips, and
+        // each child pays them to its reporter out of the tips it carries. The cap runs before the pot is
+        // unwrapped, so it is measured against the whole wREP supply and the excess can still be donated in
+        // wREP.
+        _capCarriedTips(queryTokenizer, universeId, universe);
+
         // Fork in Zoltar. It burns the fork bond from this contract's REP and credits most of it back to our
         // migration balance, so the whole pot is unwrapped first. The bond is two caps (2% of the supply) and
         // the forking query holds exactly that in its two outcomes at the cap (see Multiverse._capShares), with
@@ -98,9 +109,6 @@ library ForkLib {
         // forge-lint: disable-next-line(unsafe-typecast)
         universe.forkQuery = uint128(queryId);
         universe.isLituusFork = true;
-        // The forking query's fee leaves the fee aggregate so the children don't inherit it as a resolution
-        // fee. It is paid as the fork's reporter reward when each child spawns (see _payForkReporter).
-        MultiverseHelpers._consumeQueryFee(universe, query.fee);
         _enterMigration(zoltar, universeId, universe, queryId, zoltarQueryId, potAssets - forkThreshold, zoltarBurn);
     }
 
@@ -121,6 +129,7 @@ library ForkLib {
         mapping(uint256 queryId => Multiverse.Query) storage queries,
         mapping(uint248 universeId => mapping(uint256 queryId => Multiverse.QueryResolution)) storage queryResolutions,
         IZoltar zoltar,
+        IQueryTokenizer queryTokenizer,
         uint248 universeId,
         uint256 queryId
     ) external {
@@ -144,6 +153,9 @@ library ForkLib {
         universe.forkQuery = uint128(queryId);
         // Explicit for clarity: a mirrored fork pays nothing out for its forking query.
         universe.isLituusFork = false;
+        // A mirrored fork has no forking Lituus query: every tip in the aggregate is an open query's. Capped
+        // before the pot is parked, as in a Lituus fork.
+        _capCarriedTips(queryTokenizer, universeId, universe);
         _enterMigration(zoltar, universeId, universe, queryId, zoltarQuestionId, 0, 0);
     }
 
@@ -180,12 +192,13 @@ library ForkLib {
 
     /**
      * @notice Parks the contract's entire wREP holding of a forking universe in the Zoltar
-     *         migration balance: query fees, the forking query's pot, and all other stakes and
+     *         migration balance: query fees, tips, the forking query's pot, and all other stakes and
      *         unclaimed winnings. Runs once, in the fork tx.
      * @dev `unwrappedAssets` is REP already unwrapped and still held here (the pot left after the fork
      *      bond for a Lituus fork, zero for a mirrored one) and `zoltarBurn` what Zoltar kept of the
      *      bond. From here every path to this value is a "second part" of a migration — minting into
-     *      a child universe (fee splits at spawn, stakes through migrateStake).
+     *      a child universe (fee and tip splits at spawn, the forking query's reward and tips at spawn, stakes
+     *      through migrateStake).
      *      Nothing is ever withdrawable on the parent side again. unmigratedSupply records the pot as
      *      it stood before the fork, parked plus burned: stake claims take their principal out of it
      *      at face value, so it has to carry the burned part too. SR max supply = totalMigratedOut +
@@ -216,6 +229,72 @@ library ForkLib {
     function _createForkQuestionString(Multiverse.Query storage query) private view returns (string memory) {
         // TODO: Placeholder for now
         return query.question;
+    }
+
+    /**
+     * @notice Sets the tips a forking universe's children carry: capped at 0.1% of its wREP supply
+     *         (FORK_TIP_CAP_DIVISOR), then rounded down to what a child's vault mints for them. Runs once, in the
+     *         fork tx, before the pot is unwrapped.
+     * @dev The aggregate it caps is every unpaid tip the universe holds: its open queries' tips and, in a Lituus
+     *      fork, the forking query's. One cap covers them all.
+     *      Every child copies the carried tips, outside the counted migration lanes, so wREP placed as tips
+     *      would otherwise reach every child without choosing a side. The cap bounds that copy. The supply is
+     *      the vault's share supply as it stands in the fork tx, the Multiverse's own holdings included: tips are
+     *      share amounts, so nothing is converted, and the cap is the same fraction of the wrapped REP at any
+     *      rate.
+     *      The cap has no floor: the tips a universe inherited are held against its own supply like the tips
+     *      placed in it. A universe that forks before its parent's REP has migrated in holds little more in its
+     *      vault than its own fee and tip aggregates, and 0.1% of that is next to nothing: nearly all of its
+     *      tips are excess (see below). That loss is accepted.
+     *      The copy goes through the rate, shares to REP here and REP to shares in the child, and both steps
+     *      round down, so a child's vault can mint a wei less than the shares carried. The carried aggregate is
+     *      rounded down to that amount here, once, and stored in carriedTips. Every child then draws exactly that
+     *      (see _fundChildAndPayForkReporter), and the wei stays in this universe's balance, parked with the pot.
+     *      totalTips keeps the aggregate before the cap and the rounding, and every query's tips are cut by
+     *      carriedTips / totalTips, rounded down: the forking query's at spawn, an open query's wherever a child
+     *      reads them (see Multiverse._carriedTips). The cut tips never add up to more than the carried
+     *      aggregate they are paid from: the rounding leaves dust in a child's aggregate, never a shortage.
+     *      The excess above the cap is exact. It goes to the universe's query-token pool, which leaves the
+     *      universe only through the counted QueryTokenizer.migrate, into one child per token. If the universe
+     *      has no query tokens the excess stays in the balance: it is parked with the pot and no child ever
+     *      draws it. It is not burned with burnShares: that would raise the rate and hand part of it back to the
+     *      fee and tip copies.
+     *      The donation is one call to the tokenizer, which both decides and books (see
+     *      IQueryTokenizer.donateRep), followed at once by the transfer of what it accepted.
+     */
+    function _capCarriedTips(IQueryTokenizer queryTokenizer, uint248 universeId, Multiverse.Universe storage universe)
+        private
+    {
+        uint256 tips = universe.totalTips;
+        // No unpaid tips: nothing to carry, and carriedTips stays zero.
+        if (tips == 0) return;
+        ILituusRep repToken = universe.repToken;
+        uint256 cap = repToken.totalSupply() / MultiverseHelpers.FORK_TIP_CAP_DIVISOR;
+        // What a child's vault mints for the tips under the cap: shares to REP and back at this universe's rate,
+        // which is final from here on and is the rate every child's vault starts at.
+        uint256 carried = _asChildShares(tips > cap ? cap : tips, repToken.rate());
+        // At most the aggregate, within uint128. A zero is what the slot holds already.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (carried != 0) universe.carriedTips = uint128(carried);
+        // Carried whole: nothing was cut.
+        if (carried == tips) return;
+
+        uint256 donated;
+        if (tips > cap) {
+            uint256 excess = tips - cap;
+            // The tokenizer is asked once. It takes the excess only if the universe has query tokens to carry
+            // it out, and on a yes it has already credited its pool, so the REP it now expects follows right
+            // here. The pool and the tokenizer's balance cannot come apart:
+            // - only the vault's own transfer runs between the credit and the REP arriving, and it calls no
+            //   one, so nothing can act on a pool that is ahead of its balance;
+            // - a transfer that failed would revert this whole fork tx, the credit included.
+            // On a no nothing was credited, and the excess stays in the pot that is parked below.
+            if (queryTokenizer.donateRep(universeId, excess)) {
+                donated = excess;
+                repToken.safeTransfer(address(queryTokenizer), excess);
+            }
+        }
+        emit Multiverse.TipsCapped(universeId, tips, carried, donated);
     }
 
     /* ============================================= SPAWN FUNCTIONS ============================================= */
@@ -328,10 +407,10 @@ library ForkLib {
         if (zoltar.getForkThreshold(childUniverseId) == 0) revert Multiverse.InvalidUniverse();
 
         // Deploy a Lituus REP token that wraps the child's Zoltar REP token.
-        // The child vault starts at the parent's current rate.
+        // The child vault starts at the parent's rate, final since the parent forked.
         // The deployer makes its caller the owner: under DELEGATECALL that is the Multiverse.
-        ILituusRep childUniverseRepToken =
-            tokenDeployer.deployLituusRep(address(childUniverseZoltarRepToken), parentUniverse.repToken.rate());
+        uint256 rate = parentUniverse.repToken.rate();
+        ILituusRep childUniverseRepToken = tokenDeployer.deployLituusRep(address(childUniverseZoltarRepToken), rate);
         // migrate() and wrap() through Permit2 bring the underlying here first and wrap it from this contract.
         IERC20(address(childUniverseZoltarRepToken)).forceApprove(address(childUniverseRepToken), type(uint256).max);
         // The child vault spawns with unwrap OPEN: unwrapping child wREP harms nothing — fork
@@ -346,20 +425,6 @@ library ForkLib {
         childUniverse.forkTime = 0;
         childUniverse.parent = universeId;
 
-        // Fund the child with the parent's whole fee aggregate: split from the parked migration
-        // balance (a full copy per child — Zoltar's per-child escrow makes the duplication legal)
-        // and wrap into the child vault. This backs the resolutions of EVERY query the child
-        // inherits; the carried counter re-parks if the child itself forks later. Deliberately NOT
-        // counted in totalMigratedIn/totalMigratedOut/max: fees duplicate per child and are not
-        // single-spend voting capital — totalQueryFees is their ledger.
-        uint256 feeAssets = parentUniverse.repToken.convertToAssets(parentUniverse.totalQueryFees);
-        if (feeAssets > 0) {
-            uint256 feeShares = _moveParkedToChild(zoltar, universeId, childUniverseRepToken, outcome, feeAssets);
-            // Share amounts are REP amounts within uint128.
-            // forge-lint: disable-next-line(unsafe-typecast)
-            childUniverse.totalQueryFees = uint128(feeShares);
-        }
-
         // Every child resolves the forking query to its own outcome; descendants inherit it via the
         // ancestor walk
         Multiverse.QueryResolution storage resolution = queryResolutions[childUniverseId][queryId];
@@ -370,27 +435,30 @@ library ForkLib {
         emit Multiverse.QueryResolved(msg.sender, childUniverseId, queryId, resolution.outcome);
         emit Multiverse.ChildUniverseSpawned(universeId, childUniverseId, outcome);
 
-        // Only a Lituus fork has a forking query with stakes. Its reporter is paid here, the stakes are
-        // claimed through migrateStake.
-        if (parentUniverse.isLituusFork) {
-            _payForkReporter(
-                universes,
-                queries,
-                queryResolutions,
-                zoltar,
-                reportingPeriod,
-                universeId,
-                childUniverseId,
-                childUniverseRepToken,
-                queryId,
-                outcome
-            );
-        }
+        // The child draws its copies of the parent's fee and tip aggregates and pays the forking query's reporter,
+        // in one draw. The stakes are claimed through migrateStake.
+        _fundChildAndPayForkReporter(
+            universes,
+            queries,
+            queryResolutions,
+            zoltar,
+            reportingPeriod,
+            universeId,
+            childUniverseId,
+            childUniverseRepToken,
+            queryId,
+            outcome,
+            rate
+        );
     }
 
     /// @dev Draws `assets` from the parked migration balance of `universeId` into the child for `outcome` and
     ///      wraps them into the child vault. Zoltar lets each child draw up to the whole parked balance, so a
     ///      draw into one child never reduces what another child can draw.
+    ///      Reverts when `assets` make no child share (the vault's ZeroShares): a single wei at a rate above 1.
+    ///      A stake claim that small only fails for its caller, who keeps the stake. A spawn must never fail
+    ///      that way: the amounts it draws are frozen in the forked parent, so the child could never spawn. It
+    ///      does not draw through here: _fundChildAndPayForkReporter draws only for whole child shares.
     function _moveParkedToChild(
         IZoltar zoltar,
         uint248 universeId,
@@ -402,11 +470,24 @@ library ForkLib {
         childShares = childRepToken.wrap(address(this), assets);
     }
 
-    /// @dev Pays the forking query's reporter reward in a newly spawned child. The child resolves the query to
-    ///      `outcome`, so the parent's first reporter of that outcome earned the fee ramp there, paid in child
-    ///      wREP from the parked balance. Nothing is paid if nobody staked on `outcome`. The unpaid part of the
-    ///      fee is never drawn, so it is effectively burned in the child.
-    function _payForkReporter(
+    /// @dev Funds a newly spawned child and pays the forking query's reporter there, out of one draw from the
+    ///      parked balance. Every child gets a full copy of what the parent's fork froze for it (Zoltar's
+    ///      per-child escrow makes the duplication legal), not counted in totalMigratedIn/totalMigratedOut: the
+    ///      copies are not single-spend voting capital, only migrate and migrateStake are votes.
+    ///      - Fees: the parent's fee aggregate, which backs the resolutions of every query the child inherits.
+    ///        The forking query is resolved in the child here, so its fee is consumed here, like any resolution
+    ///        consumes a fee: at most what the aggregate holds (see MultiverseHelpers._consumeQueryFee). The rest
+    ///        is the child's totalQueryFees.
+    ///      - Tips: the parent's carriedTips. The forking query's are paid here, out of that amount, the way any
+    ///        resolution pays tips out of totalTips, cut by the fork's ratio like every other query's (see
+    ///        MultiverseHelpers._cutTips). The rest is the child's totalTips.
+    ///      - Reporter: the parent's first reporter of `outcome` gets the forking query's tips and its fee ramp,
+    ///        measured on the fee consumed. The unpaid part of the fee is never drawn: it stays parked. If nobody
+    ///        staked on `outcome`, nothing is owed: the forking query's tips and fee stay parked.
+    ///      A mirrored fork has no forking query with stakes: its child keeps the whole fee aggregate and all the
+    ///      carried tips, and pays nobody.
+    /// @param rate The parent's rate, final since its fork: the child's vault opens at it.
+    function _fundChildAndPayForkReporter(
         mapping(uint248 universeId => Multiverse.Universe) storage universes,
         mapping(uint256 queryId => Multiverse.Query) storage queries,
         mapping(uint248 universeId => mapping(uint256 queryId => Multiverse.QueryResolution)) storage queryResolutions,
@@ -416,24 +497,77 @@ library ForkLib {
         uint248 childUniverseId,
         ILituusRep childRepToken,
         uint256 queryId,
-        uint256 outcome
+        uint256 outcome,
+        uint256 rate
     ) private {
-        Multiverse.QueryResolution storage resolution = queryResolutions[universeId][queryId];
-        Multiverse.OutcomeStakes storage winnerStakes = resolution.outcomes[outcome];
-        address reporter = winnerStakes.firstReporter;
-        if (reporter == address(0)) return;
+        Multiverse.Universe storage parentUniverse = universes[universeId];
 
-        // Ramps to the full fee over the reporting window, like the non-fork resolution.
-        uint256 reporterPay = MultiverseHelpers._timeBasedFeeShare(
-            queries[queryId].fee, winnerStakes.firstReportTime - resolution.queryCreateTime, reportingPeriod
+        // 1. Split what the parent froze, in its shares: the forking query's fee and tips come off the copies.
+        //    carried = forkQueryTips (the forking query's, cut like every other query's) + childTips (the rest).
+        uint256 fees = parentUniverse.totalQueryFees;
+        uint256 carried = parentUniverse.carriedTips;
+        uint256 forkQueryTips;
+        address reporter;
+        uint256 feeShare;
+        if (parentUniverse.isLituusFork) {
+            uint256 forkQueryFee = queries[queryId].fee;
+            if (forkQueryFee > fees) forkQueryFee = fees;
+            fees -= forkQueryFee;
+            Multiverse.QueryResolution storage resolution = queryResolutions[universeId][queryId];
+            Multiverse.OutcomeStakes storage winnerStakes = resolution.outcomes[outcome];
+            // Nothing carried: nothing to split, and the record's tips are not read.
+            if (carried != 0) {
+                forkQueryTips = MultiverseHelpers._cutTips(resolution.tips, carried, parentUniverse.totalTips);
+            }
+            reporter = winnerStakes.firstReporter;
+            if (reporter != address(0)) {
+                // Ramps to the full fee over the reporting window, like the non-fork resolution.
+                feeShare = MultiverseHelpers._timeBasedFeeShare(
+                    forkQueryFee, winnerStakes.firstReportTime - resolution.queryCreateTime, reportingPeriod
+                );
+            }
+        }
+        // The record's tips are part of the parent's totalTips, so their cut is at most `carried`.
+        uint256 childTips = carried - forkQueryTips;
+        // The forking query's tips are owed to the first reporter of this child's outcome. If nobody staked on
+        // it, they are not drawn and stay parked.
+        uint256 reporterTips = reporter == address(0) ? 0 : forkQueryTips;
+
+        // 2. What each part makes in the child. The tips are whole child shares already: the fork tx rounded
+        //    carriedTips (see _capCarriedTips). The fee aggregate and the fee share go through the rate rounded
+        //    down, as a draw of their own would: the child's aggregate can come out a wei short, and an amount
+        //    that makes no child share stays parked.
+        uint256 childFees = _asChildShares(fees, rate);
+        uint256 reporterShares = reporterTips + _asChildShares(feeShare, rate);
+        uint256 shares = childFees + childTips + reporterShares;
+        if (shares == 0) return;
+
+        // 3. One draw: the REP those shares cost, rounded up. Each part's shares are at most its REP at the rate,
+        //    so this is never more than drawing each part on its own would take: it stays within what the pot
+        //    holds for them. The child's vault mints exactly `shares` for it, at any rate: wrapShares pulls the
+        //    shares' cost rounded up at the vault's rate, which is `rate`, so the same REP the split drew.
+        zoltar.splitMigrationRep(universeId, LituusRepMath.toAssetsUp(shares, rate), outcome);
+        childRepToken.wrapShares(address(this), shares);
+
+        // 4. The child keeps its parts, and the reporter gets the rest.
+        Multiverse.Universe storage childUniverse = universes[childUniverseId];
+        // Share amounts are REP amounts within uint128.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (childFees != 0) childUniverse.totalQueryFees = uint128(childFees);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (childTips != 0) childUniverse.totalTips = uint128(childTips);
+        // Nothing owed: nobody staked on this outcome, or no tips and a fee share that makes no child share.
+        if (reporterShares == 0) return;
+        childRepToken.safeTransfer(reporter, reporterShares);
+        emit Multiverse.ReporterRewardPaid(
+            reporter, childUniverseId, queryId, reporterShares - reporterTips, reporterTips
         );
-        if (reporterPay == 0) return;
+    }
 
-        uint256 assets = universes[universeId].repToken.convertToAssets(reporterPay);
-        uint256 childShares = _moveParkedToChild(zoltar, universeId, childRepToken, outcome, assets);
-        childRepToken.safeTransfer(reporter, childShares);
-
-        emit Multiverse.ReporterRewardPaid(reporter, childUniverseId, queryId, childShares);
+    /// @dev What `shares` of a forked universe make in a child's vault, which opens at the forked universe's
+    ///      `rate`: shares to REP and back, both rounded down, as a draw of them would mint.
+    function _asChildShares(uint256 shares, uint256 rate) private pure returns (uint256) {
+        return LituusRepMath.toShares(LituusRepMath.toAssets(shares, rate), rate);
     }
 
     /* =========================================== MIGRATION FUNCTIONS =========================================== */

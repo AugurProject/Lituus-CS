@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.35;
 
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import { Multiverse } from "src/Multiverse.sol";
 import { LituusRep } from "src/LituusRep.sol";
 import { ILituusRep } from "src/interfaces/ILituusRep.sol";
+import { MultiverseHelpers } from "src/libraries/MultiverseHelpers.sol";
 import { MultiverseFuzzFixtures } from "./Multiverse.fuzz.fixtures.sol";
 
 /// @notice Property-based tests for the forking query's payouts and the settlement of the parent's other
@@ -24,6 +27,8 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
     // leaving the user 200 ether at the high end, enough for the cap on every outcome.
     uint256 internal constant MIN_RATE_BURN = 0.001 ether;
     uint256 internal constant MAX_RATE_BURN = 800 ether;
+    // The same ahead of a fork escalated by two reporters from fresh balances: both still afford the cap.
+    uint256 internal constant MAX_TIP_RATE_BURN = 100 ether;
     // Side queries of the settlement fuzz: with at most three reports on a fee of 0.1 ether or less, a
     // ladder never gets anywhere near the cap.
     uint256 internal constant SIDE_QUERIES = 3;
@@ -101,7 +106,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
     ///      plus the return the capped outcomes get, everything above the cap less what Zoltar burned of the
     ///      fork bond, over the cap. The same in every child.
     function _expectedChildPayout(uint256 queryId, uint256 amount) internal view returns (uint256) {
-        (,,, uint96 totalStaked,, uint96 cap, uint96 forkBurn,,) = multiverse.queryResolutions(GENESIS_UID, queryId);
+        (,,, uint96 totalStaked,, uint96 cap, uint96 forkBurn,,,) = multiverse.queryResolutions(GENESIS_UID, queryId);
         uint256 distributable = uint256(totalStaked) - cap - forkBurn;
         return amount + amount * distributable / cap;
     }
@@ -115,6 +120,11 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
     ///      against the parent record: parent shares to assets at the parent rate, assets to child shares at
     ///      the child's, which starts at the parent's. Returns the claimed principal in assets, as the
     ///      contract counts it.
+    ///      A known edge: a payout that makes no child share cannot be claimed on its own. That is a single wei
+    ///      at a rate above 1, such as a stake that only filled the last wei to the cap. The child vault's wrap
+    ///      rejects the claim and the stake stays in place (see the unit test
+    ///      test_MigrateStake_AOneWeiTriggerStakeCannotBeClaimedAlone). Its entry in `staked` is cleared, so the
+    ///      caller's totals count only what was claimed.
     function _claimEveryStakeInEveryChild(uint256 queryId, uint256[4][3] memory staked)
         internal
         returns (uint256 principalAssets)
@@ -132,6 +142,14 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
                 uint256 balanceBefore = childRep.balanceOf(reporters[r]);
                 uint256 expected =
                     childRep.convertToShares(genesisRep.convertToAssets(_expectedChildPayout(queryId, amount)));
+                if (expected == 0) {
+                    vm.prank(reporters[r]);
+                    vm.expectRevert(LituusRep.ZeroShares.selector);
+                    multiverse.migrateStake(GENESIS_UID, queryId, outcomes[o], outcomes[o]);
+                    assertEq(multiverse.getUserStake(GENESIS_UID, queryId, reporters[r], outcomes[o]), amount);
+                    staked[r][o] = 0;
+                    continue;
+                }
                 vm.prank(reporters[r]);
                 multiverse.migrateStake(GENESIS_UID, queryId, outcomes[o], outcomes[o]);
                 assertEq(childRep.balanceOf(reporters[r]) - balanceBefore, expected);
@@ -151,9 +169,9 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
         uint256 forkThreshold = zoltar.getForkThreshold(GENESIS_UID);
 
         (uint256 queryId, uint256[4][3] memory staked) = _buildRandomForkingLadder(seed);
-        (,,, uint96 totalStaked,,,,,) = multiverse.queryResolutions(GENESIS_UID, queryId);
+        (,,, uint96 totalStaked,,,,,,) = multiverse.queryResolutions(GENESIS_UID, queryId);
         uint256 parked = zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID);
-        (,,,,,,,,,,,, uint128 unmigratedBefore) = multiverse.universes(GENESIS_UID);
+        uint128 unmigratedBefore = _universe(GENESIS_UID).unmigratedSupply;
         // The pot is carried at face value; what is parked is the pot less Zoltar's burn on the bond.
         assertEq(unmigratedBefore, parked + _forkBurn(forkThreshold));
 
@@ -162,7 +180,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
         uint256 principalClaimed = _claimEveryStakeInEveryChild(queryId, staked);
         assertEq(principalClaimed, totalStaked);
 
-        // Every child drew its own winners' payouts (no fee copy: the forking query's fee is excluded),
+        // Every child drew its own winners' payouts (no fee copy: the forking query's fee is left out of it),
         // which never add up to the parked balance.
         for (uint256 o = 0; o < outcomes.length; o++) {
             assertLe(zoltar.splitPerChild(address(multiverse), GENESIS_UID, outcomes[o]), parked);
@@ -170,7 +188,8 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
 
         // The stakes left the supply as counted migration at face value; what stays is the forking query's
         // fee. The burn is accounted on the record, not here.
-        (,,,,,,,,,, uint128 totalOut,, uint128 unmigratedAfter) = multiverse.universes(GENESIS_UID);
+        uint128 totalOut = _universe(GENESIS_UID).totalMigratedOut;
+        uint128 unmigratedAfter = _universe(GENESIS_UID).unmigratedSupply;
         assertEq(totalOut, totalStaked);
         assertEq(unmigratedAfter, unmigratedBefore - totalStaked);
         assertEq(unmigratedAfter, fee);
@@ -178,17 +197,14 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
 
     /// @dev Property: whatever the vault rate, the forking query's two outcomes at the cap hold the fork bond
     /// in shares, the fee on top covers it in REP, the fork fires and leaves no REP behind, and every stake
-    /// is still paid in full in its child from a parked balance that is the pot less Zoltar's burn. The rate
+    /// that makes a child share is still paid in full in its child from a parked balance that is the pot less
+    /// Zoltar's burn (a stake of a single wei makes none and stays unclaimed). The rate
     /// is moved directly (shares burned the way a resolution burns them) rather than through ladders, so any
     /// rate gets covered, not only the ones resolutions happen to produce.
     function testFuzz_Fork_TwoCapsCoverTheBondAtAnyRate(uint256 seed, uint256 fee, uint256 burnSeed) public {
         fee = bound(fee, MIN_LADDER_FEE, MAX_LADDER_FEE);
         feeCtl.setFee(fee);
-        uint256 sharesToBurn = bound(burnSeed, MIN_RATE_BURN, MAX_RATE_BURN);
-        vm.prank(user);
-        genesisRep.transfer(address(multiverse), sharesToBurn);
-        vm.prank(address(multiverse));
-        genesisRep.burnShares(sharesToBurn);
+        _burnShares(genesisRep, user, bound(burnSeed, MIN_RATE_BURN, MAX_RATE_BURN));
         assertGt(genesisRep.rate(), LituusRep(address(genesisRep)).SCALE());
 
         uint256 supply = zoltar.getUniverseTheoreticalSupply(GENESIS_UID);
@@ -196,7 +212,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
         uint256 bondShares = genesisRep.convertToSharesUp(forkThreshold);
 
         (uint256 queryId, uint256[4][3] memory staked) = _buildRandomForkingLadder(seed);
-        (,,, uint96 totalStaked,, uint96 cap, uint96 forkBurn,,) = multiverse.queryResolutions(GENESIS_UID, queryId);
+        (,,, uint96 totalStaked,, uint96 cap, uint96 forkBurn,,,) = multiverse.queryResolutions(GENESIS_UID, queryId);
         assertEq(cap, genesisRep.convertToSharesUp(supply / multiverse.CAP_DIVISOR()));
         assertGe(totalStaked, 2 * uint256(cap));
         assertGe(totalStaked, bondShares);
@@ -206,7 +222,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
         assertEq(underlying.balanceOf(address(multiverse)), 0);
         assertEq(genesisRep.balanceOf(address(multiverse)), 0);
         uint256 parked = zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID);
-        (,,,,,,,,,,,, uint128 unmigratedBefore) = multiverse.universes(GENESIS_UID);
+        uint128 unmigratedBefore = _universe(GENESIS_UID).unmigratedSupply;
         assertEq(unmigratedBefore, parked + _forkBurn(forkThreshold));
         assertEq(forkBurn, genesisRep.convertToSharesUp(_forkBurn(forkThreshold)));
 
@@ -214,7 +230,8 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
         for (uint256 o = 0; o < outcomes.length; o++) {
             assertLe(zoltar.splitPerChild(address(multiverse), GENESIS_UID, outcomes[o]), parked);
         }
-        (,,,,,,,,,, uint128 totalOut,, uint128 unmigratedAfter) = multiverse.universes(GENESIS_UID);
+        uint128 totalOut = _universe(GENESIS_UID).totalMigratedOut;
+        uint128 unmigratedAfter = _universe(GENESIS_UID).unmigratedSupply;
         assertEq(totalOut, principalAssets);
         assertEq(unmigratedAfter, unmigratedBefore - principalAssets);
     }
@@ -239,7 +256,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
             multiverse.spawnChildUniverse(GENESIS_UID, outcomes[o]);
             ILituusRep childRep = multiverse.repTokenOf(_childId(GENESIS_UID, outcomes[o]));
             if (side.firstReporter == address(0)) {
-                // Nothing drawn for this child: no fee copy (the forking query's fee is excluded) and
+                // Nothing drawn for this child: no fee copy (the forking query's fee is left out of it) and
                 // no reporter.
                 assertEq(childRep.totalAssets(), 0);
                 continue;
@@ -276,7 +293,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
 
         vm.warp(vm.getBlockTimestamp() + multiverse.APPEAL_PERIOD() + 1);
         for (uint256 q = 0; q < SIDE_QUERIES; q++) {
-            (,, uint16 stakeCount,,,,,,) = multiverse.queryResolutions(GENESIS_UID, side[q].id);
+            (,, uint16 stakeCount,,,,,,,) = multiverse.queryResolutions(GENESIS_UID, side[q].id);
             if (stakeCount == 0 || uint256(keccak256(abi.encode(seed, "resolve", q))) % 2 == 0) continue;
             vm.prank(resolver);
             multiverse.resolve(GENESIS_UID, side[q].id);
@@ -297,7 +314,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
     ///      other stake comes back as it was. Returns the votes added to each child, indexed like `outcomes`.
     function _settleSideStakes(SideQuery[] memory side, uint256 seed) internal returns (uint256[4] memory votes) {
         for (uint256 q = 0; q < side.length; q++) {
-            (,,, uint96 totalStaked,,,, uint256 winner,) = multiverse.queryResolutions(GENESIS_UID, side[q].id);
+            (,,, uint96 totalStaked,,,, uint256 winner,,) = multiverse.queryResolutions(GENESIS_UID, side[q].id);
             for (uint256 r = 0; r < reporters.length; r++) {
                 for (uint256 o = 0; o < outcomes.length; o++) {
                     uint256 amount = side[q].staked[r][o];
@@ -346,7 +363,7 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
 
         (uint256 forkQueryId, uint256[4][3] memory forkStaked) = _buildRandomForkingLadder(seed);
         uint256 parked = zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID);
-        (,,,,,,,,,,,, uint128 unmigratedBefore) = multiverse.universes(GENESIS_UID);
+        uint128 unmigratedBefore = _universe(GENESIS_UID).unmigratedSupply;
         assertEq(unmigratedBefore, parked + _forkBurn(forkThreshold));
 
         uint256 totalVotes = _claimEveryStakeInEveryChild(forkQueryId, forkStaked);
@@ -358,12 +375,12 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
             for (uint256 r = 0; r < reporters.length; r++) {
                 forkVotes += genesisRep.convertToAssets(forkStaked[r][o]);
             }
-            (,,,,,,, uint128 totalIn,,,,,) = multiverse.universes(_childId(GENESIS_UID, outcomes[o]));
-            assertEq(totalIn, forkVotes + sideVotes[o]);
+            assertEq(_universe(_childId(GENESIS_UID, outcomes[o])).totalMigratedIn, forkVotes + sideVotes[o]);
             totalVotes += sideVotes[o];
             assertLe(zoltar.splitPerChild(address(multiverse), GENESIS_UID, outcomes[o]), parked);
         }
-        (,,,,,,,,,, uint128 totalOut,, uint128 unmigratedAfter) = multiverse.universes(GENESIS_UID);
+        uint128 totalOut = _universe(GENESIS_UID).totalMigratedOut;
+        uint128 unmigratedAfter = _universe(GENESIS_UID).unmigratedSupply;
         assertEq(totalOut, totalVotes);
         assertEq(unmigratedAfter, unmigratedBefore - totalVotes);
 
@@ -380,5 +397,339 @@ contract MultiverseForkFuzzTest is MultiverseFuzzFixtures {
         }
         assertGe(unmigratedAfter, openFees);
         assertLe(unmigratedAfter, openFees + settlements);
+    }
+
+    /// @dev Property: over two nested forks, each capped or not, at any two rates, the rounding of the tip pools
+    /// and of the cuts stays within a few wei and always on the pool's side.
+    /// - A fork carries its pool, capped, rounded down to what a child's vault mints for it, and a child's pool
+    ///   is exactly that. The pool the fork held stays on its record.
+    /// - A query reads what it was owed one level up, cut by carried / pool and rounded down.
+    /// - The tips owed never exceed the pool. The pool exceeds them by at most 2 wei per level (a wei per query,
+    ///   less one).
+    /// - Every query is paid in full out of the grandchild's pool, and what stays in it is that dust.
+    /// Three genesis queries are tipped, the first one again in the child, so records sit at both levels.
+    function testFuzz_TipCap_RoundingStaysWithinBoundsOverTwoForks(
+        uint256[3] memory tipSeeds,
+        uint256 childTipSeed,
+        uint256 burnSeed,
+        uint256 childBurnSeed,
+        bool smallTips
+    ) public {
+        _burnShares(genesisRep, user, bound(burnSeed, MIN_RATE_BURN, MAX_TIP_RATE_BURN));
+        uint256 cap1 = genesisRep.totalSupply() / MultiverseHelpers.FORK_TIP_CAP_DIVISOR;
+        // Large tips mostly cap both forks, small ones mostly neither.
+        uint256 maxTip = smallTips ? cap1 / 8 : cap1;
+        uint256[3] memory ids;
+        uint256[3] memory tips;
+        uint256 pool1;
+        for (uint256 i = 0; i < 3; i++) {
+            ids[i] = _createQuery();
+            tips[i] = bound(tipSeeds[i], 1, maxTip);
+            vm.prank(reporter);
+            multiverse.tip(GENESIS_UID, ids[i], tips[i]);
+            pool1 += tips[i];
+        }
+        _escalateToFork(GENESIS_UID, _createQuery(), user, reporter);
+        // The genesis carries its pool up to the cap, rounded down through its rate.
+        uint256 carried1 = _asChildShares(genesisRep, pool1 > cap1 ? cap1 : pool1);
+        assertEq(_universe(GENESIS_UID).carriedTips, carried1);
+        assertEq(_universe(GENESIS_UID).totalTips, pool1);
+
+        // One level down: the child holds what the genesis carried, and each query is cut by carried1 / pool1.
+        multiverse.spawnChildUniverse(GENESIS_UID, 1);
+        uint248 child = _childId(GENESIS_UID, 1);
+        uint256 ledger1 = _universe(child).totalTips;
+        assertEq(ledger1, carried1);
+        uint256[3] memory owed1;
+        uint256 sum1;
+        for (uint256 i = 0; i < 3; i++) {
+            owed1[i] = multiverse.getTips(child, ids[i]);
+            assertEq(owed1[i], tips[i] * carried1 / pool1);
+            sum1 += owed1[i];
+        }
+        assertLe(sum1, ledger1);
+        assertLe(ledger1 - sum1, 2);
+
+        // The child: funded, the first query tipped again, the rate moved, then forked on a query of its own.
+        ILituusRep childRep = multiverse.repTokenOf(child);
+        _wrapFromZoltar(child, user, USER_REP_BALANCE);
+        _wrapFromZoltar(child, reporter, 100 ether);
+        uint256 childTip = bound(childTipSeed, 1, maxTip);
+        vm.prank(reporter);
+        multiverse.tip(child, ids[0], childTip);
+        owed1[0] += childTip;
+        _burnShares(childRep, user, bound(childBurnSeed, MIN_RATE_BURN, MAX_TIP_RATE_BURN));
+        uint256 cap2 = childRep.totalSupply() / MultiverseHelpers.FORK_TIP_CAP_DIVISOR;
+        uint256 pool2 = ledger1 + childTip;
+        uint256 childForkQueryId = multiverse.queryCount();
+        vm.prank(user);
+        multiverse.createQuery(child, "q", 3);
+        _escalateToFork(child, childForkQueryId, user, user);
+        uint256 carried2 = _asChildShares(childRep, pool2 > cap2 ? cap2 : pool2);
+        assertEq(_universe(child).carriedTips, carried2);
+        assertEq(_universe(child).totalTips, pool2);
+
+        // Two levels down: the grandchild holds what the child carried, and what the child owed each query is
+        // cut by carried2 / pool2.
+        multiverse.spawnChildUniverse(child, 1);
+        uint248 grandchild = _childId(child, 1);
+        uint256 ledger2 = _universe(grandchild).totalTips;
+        assertEq(ledger2, carried2);
+        uint256[3] memory owed2;
+        uint256 sum2;
+        for (uint256 i = 0; i < 3; i++) {
+            owed2[i] = multiverse.getTips(grandchild, ids[i]);
+            assertEq(owed2[i], owed1[i] * carried2 / pool2);
+            sum2 += owed2[i];
+        }
+        assertLe(sum2, ledger2);
+        assertLe(ledger2 - sum2, 4);
+
+        // Every query expires unreported in the grandchild and pays its resolver the fee plus its tips, in full.
+        // Two reporting periods on, the resolver's fee share has ramped up to the whole fee.
+        ILituusRep grandchildRep = multiverse.repTokenOf(grandchild);
+        vm.warp(vm.getBlockTimestamp() + 2 * REPORTING_PERIOD);
+        for (uint256 i = 0; i < 3; i++) {
+            uint256 resolverBefore = grandchildRep.balanceOf(resolver);
+            vm.prank(resolver);
+            multiverse.resolve(grandchild, ids[i]);
+            assertEq(grandchildRep.balanceOf(resolver) - resolverBefore, DEFAULT_FEE + owed2[i]);
+        }
+        uint256 leftover = _universe(grandchild).totalTips;
+        assertEq(leftover, ledger2 - sum2);
+        // The whole-REP fees were paid out exactly, so the dust is all the Multiverse holds there.
+        assertEq(grandchildRep.balanceOf(address(multiverse)), leftover);
+    }
+
+    /// @dev Property: one cap covers the forking query's tips with an open query's, at any rate, any tip sizes
+    /// (capped or not) and any report delay.
+    /// - Both queries are cut by carried / held, rounded down, and the two cuts leave at most a wei of the pool.
+    /// - In a child whose outcome was reported, the reporter gets the forking query's cut tips and the fee share,
+    ///   each to the wei of what it makes in the child.
+    /// - Every child keeps its copy of the fee pool and the rest of the carried pool, nobody reported or not, and
+    ///   holds exactly its pools.
+    /// - The spawn draws once: what the child's shares cost, rounded up, never more than drawing each part on its
+    ///   own.
+    /// - The open query is paid in full in every child.
+    function testFuzz_TipCap_ForkingQuerySharesTheCap(
+        uint256 forkTipSeed,
+        uint256 openTipSeed,
+        uint256 burnSeed,
+        uint256 delaySeed
+    ) public {
+        _burnShares(genesisRep, user, bound(burnSeed, MIN_RATE_BURN, MAX_TIP_RATE_BURN));
+        uint256 cap = genesisRep.totalSupply() / MultiverseHelpers.FORK_TIP_CAP_DIVISOR;
+        // Up to three caps each: capped forks and uncapped ones.
+        uint256 forkTip = bound(forkTipSeed, 1, 3 * cap);
+        uint256 openTip = bound(openTipSeed, 0, 3 * cap);
+        uint256 openId;
+        if (openTip != 0) {
+            openId = _createQuery();
+            vm.prank(reporter);
+            multiverse.tip(GENESIS_UID, openId, openTip);
+        }
+        uint256 forkQueryId = _createQuery();
+        vm.prank(reporter);
+        multiverse.tip(GENESIS_UID, forkQueryId, forkTip);
+        // The whole ladder lands in one block, `delay` after the query's creation.
+        uint256 delay = bound(delaySeed, 0, multiverse.REPORTING_PERIOD());
+        vm.warp(vm.getBlockTimestamp() + delay);
+        _escalateToFork(GENESIS_UID, forkQueryId, user, reporter);
+
+        uint256 held = _universe(GENESIS_UID).totalTips;
+        uint256 carried = _universe(GENESIS_UID).carriedTips;
+        assertEq(held, forkTip + openTip);
+        assertEq(carried, _asChildShares(genesisRep, held > cap ? cap : held));
+        uint256 forkCut = Math.mulDiv(forkTip, carried, held);
+        uint256 openCut = Math.mulDiv(openTip, carried, held);
+        assertLe(carried - forkCut - openCut, 1);
+        uint256 childPool = carried - forkCut;
+        (,, uint256 fee,,) = multiverse.queries(forkQueryId);
+        uint256 feeShare = fee * delay / multiverse.REPORTING_PERIOD();
+        // The child copies the fee aggregate less the forking query's fee, which goes to its reporter. What the
+        // fee amounts make in a child, whose vault opens at the genesis rate:
+        uint256 feePool = _universe(GENESIS_UID).totalQueryFees - fee;
+        uint256 childFees = _asChildShares(genesisRep, feePool);
+        uint256 feeShares = _asChildShares(genesisRep, feeShare);
+        // Never above the share earned.
+        assertLe(feeShares, feeShare);
+
+        uint256[3] memory childOutcomes = [OUTCOME_A, OUTCOME_B, INVALID_OUTCOME];
+        address[3] memory firstReporters = [user, reporter, address(0)];
+        for (uint256 i = 0; i < childOutcomes.length; i++) {
+            multiverse.spawnChildUniverse(GENESIS_UID, childOutcomes[i]);
+            uint248 child = _childId(GENESIS_UID, childOutcomes[i]);
+            ILituusRep childRep = multiverse.repTokenOf(child);
+            assertEq(_universe(child).totalQueryFees, childFees);
+            assertEq(_universe(child).totalTips, childPool);
+            if (openTip != 0) assertEq(multiverse.getTips(child, openId), openCut);
+            assertEq(childRep.balanceOf(address(multiverse)), childFees + childPool);
+
+            // The child's shares, and what drawing each part on its own would take.
+            uint256 shares = childFees + childPool;
+            uint256 separately = genesisRep.convertToAssets(feePool);
+            if (firstReporters[i] == address(0)) {
+                separately += genesisRep.convertToAssetsUp(childPool);
+            } else {
+                shares += forkCut + feeShares;
+                separately += genesisRep.convertToAssetsUp(carried) + genesisRep.convertToAssets(feeShare);
+                // A brand-new vault: the reporter's whole balance is the spawn payment.
+                assertEq(childRep.balanceOf(firstReporters[i]), forkCut + feeShares);
+            }
+            uint256 drawn = zoltar.splitPerChild(address(multiverse), GENESIS_UID, childOutcomes[i]);
+            assertEq(drawn, genesisRep.convertToAssetsUp(shares));
+            assertLe(drawn, separately);
+        }
+
+        // The open query expires unreported in every child and pays its resolver the fee plus its cut tips.
+        if (openTip == 0) return;
+        vm.warp(vm.getBlockTimestamp() + 2 * multiverse.REPORTING_PERIOD());
+        (,, uint256 openFee,,) = multiverse.queries(openId);
+        for (uint256 i = 0; i < childOutcomes.length; i++) {
+            uint248 child = _childId(GENESIS_UID, childOutcomes[i]);
+            ILituusRep childRep = multiverse.repTokenOf(child);
+            uint256 before = childRep.balanceOf(resolver);
+            vm.prank(resolver);
+            multiverse.resolve(child, openId);
+            assertEq(childRep.balanceOf(resolver) - before, openFee + openCut);
+            assertEq(_universe(child).totalTips, childPool - openCut);
+        }
+    }
+
+    /// @dev The fees `universeId` still owes: those of the `count` queries in `queryIds` it has not resolved.
+    function _openFees(uint248 universeId, uint256[3] memory queryIds, uint256 count)
+        internal
+        view
+        returns (uint256 owed)
+    {
+        for (uint256 i = 0; i < count; i++) {
+            if (multiverse.getOutcome(universeId, queryIds[i]) != 0) continue;
+            (,, uint256 fee,,) = multiverse.queries(queryIds[i]);
+            owed += fee;
+        }
+    }
+
+    /// @dev The fee pool of `universeId` is at most the fees its open queries carry and short of them by at most
+    ///      `depth` wei: a wei per fork above it, the rounding of the copy. A pool short by more is a ledger bug
+    ///      the clamp would hide.
+    function _assertFeePoolWithinDepth(uint248 universeId, uint256[3] memory queryIds, uint256 count, uint256 depth)
+        internal
+        view
+    {
+        uint256 owed = _openFees(universeId, queryIds, count);
+        uint256 pool = _universe(universeId).totalQueryFees;
+        assertLe(pool, owed);
+        assertLe(owed - pool, depth);
+    }
+
+    /// @dev Property: fee pools copied through two forks at any two rates run short by at most a wei per fork, and
+    /// every query still resolves, consuming the fee or what is left of the pool.
+    /// - Up to three queries with uneven fees; the genesis forks on a fresh query, the child on one of them or on a
+    ///   fresh one of its own, at a random delay, so its reporter earns part of the fee or all of it.
+    /// - In the child and the grandchild: pool <= open fees <= pool + fork depth.
+    /// - The child's forking reporter is paid the ramp on the fee the spawn takes out of the child's pool: the fee,
+    ///   or the pool if that is less. Both stake claims into the grandchildren succeed without drawing past the
+    ///   parked balance.
+    /// - In the grandchild every query resolves, some reported and some not, in a random order; each consumes the
+    ///   fee or the rest of the pool, whichever is less. The pool ends empty and the Multiverse holds nothing
+    ///   there.
+    function testFuzz_FeePool_ShortChildsPayWhatTheyHold(
+        uint256[3] memory feeSeeds,
+        uint256 countSeed,
+        uint256 burnSeed,
+        uint256 childBurnSeed,
+        bool forkOnOpenQuery,
+        uint256 delaySeed,
+        uint256 orderSeed,
+        uint8 reportMask
+    ) public {
+        _burnShares(genesisRep, user, bound(burnSeed, MIN_RATE_BURN, MAX_TIP_RATE_BURN));
+        uint256 count = bound(countSeed, 1, 3);
+        uint256[3] memory queryIds;
+        for (uint256 i = 0; i < count; i++) {
+            feeCtl.setFee(bound(feeSeeds[i], 2, 2 ether));
+            queryIds[i] = _createQuery();
+        }
+        feeCtl.setFee(DEFAULT_FEE);
+        _escalateToFork(GENESIS_UID, _createQuery(), user, reporter);
+        uint256 genesisForkTime = vm.getBlockTimestamp();
+
+        // One fork level down.
+        multiverse.spawnChildUniverse(GENESIS_UID, 1);
+        uint248 child = _childId(GENESIS_UID, 1);
+        _assertFeePoolWithinDepth(child, queryIds, count, 1);
+
+        // The child: funded, its rate moved, then forked by `user` alone, at a random point of the window its
+        // inherited queries restarted at the genesis fork.
+        ILituusRep childRep = multiverse.repTokenOf(child);
+        _wrapFromZoltar(child, user, USER_REP_BALANCE);
+        _burnShares(childRep, user, bound(childBurnSeed, MIN_RATE_BURN, MAX_TIP_RATE_BURN));
+        uint256 forkQueryId;
+        if (forkOnOpenQuery) {
+            forkQueryId = queryIds[0];
+        } else {
+            feeCtl.setFee(bound(feeSeeds[0] >> 128, 2, 2 ether));
+            forkQueryId = multiverse.queryCount();
+            vm.prank(user);
+            multiverse.createQuery(child, "q", 3);
+            feeCtl.setFee(DEFAULT_FEE);
+        }
+        uint256 delay = bound(delaySeed, 0, multiverse.REPORTING_PERIOD());
+        vm.warp(genesisForkTime + delay);
+        _escalateToFork(child, forkQueryId, user, user);
+        uint256 parked = zoltar.getMigrationRepBalance(address(multiverse), child);
+        // The forking query's fee stays in the child's frozen pool. Each spawn takes out the fee, or what the
+        // pool holds if that is less, and its reporter earns the ramp on that, from the start of the window (the
+        // genesis fork) to the first reports.
+        uint256 feeShare;
+        {
+            (,, uint256 forkFee,,) = multiverse.queries(forkQueryId);
+            uint256 childPool = _universe(child).totalQueryFees;
+            feeShare = MultiverseHelpers._timeBasedFeeShare(
+                forkFee < childPool ? forkFee : childPool, delay, multiverse.REPORTING_PERIOD()
+            );
+        }
+
+        // Two fork levels down. The forking query's reporter is paid that ramp, and the stake claims into both
+        // grandchildren find their REP parked.
+        uint248[2] memory grandchildren;
+        for (uint256 o = 0; o < 2; o++) {
+            multiverse.spawnChildUniverse(child, o + 1);
+            grandchildren[o] = _childId(child, o + 1);
+            ILituusRep spawnedRep = multiverse.repTokenOf(grandchildren[o]);
+            // A fee share that makes no child share stays parked.
+            assertEq(spawnedRep.balanceOf(user), _asChildShares(childRep, feeShare));
+            assertLe(spawnedRep.balanceOf(user), feeShare);
+            vm.prank(user);
+            multiverse.migrateStake(child, forkQueryId, o + 1, o + 1);
+            assertLe(zoltar.splitPerChild(address(multiverse), child, o + 1), parked);
+        }
+        uint248 grandchild = grandchildren[0];
+        ILituusRep grandchildRep = multiverse.repTokenOf(grandchild);
+        _assertFeePoolWithinDepth(grandchild, queryIds, count, 2);
+
+        // Half way through the restarted window, some of the open queries are reported, the rest left to expire.
+        _wrapFromZoltar(grandchild, reporter, 100 ether);
+        vm.warp(vm.getBlockTimestamp() + multiverse.REPORTING_PERIOD() / 2);
+        for (uint256 i = 0; i < count; i++) {
+            if (multiverse.getOutcome(grandchild, queryIds[i]) != 0 || (reportMask >> i) & 1 == 0) continue;
+            vm.prank(reporter);
+            multiverse.report(grandchild, queryIds[i], 1);
+        }
+        vm.warp(vm.getBlockTimestamp() + 2 * multiverse.REPORTING_PERIOD());
+
+        // Each resolution consumes the fee or the rest of the pool, whichever is less.
+        uint256 start = bound(orderSeed, 0, count - 1);
+        for (uint256 k = 0; k < count; k++) {
+            uint256 queryId = queryIds[(start + k) % count];
+            if (multiverse.getOutcome(grandchild, queryId) != 0) continue;
+            (,, uint256 fee,,) = multiverse.queries(queryId);
+            uint256 poolBefore = _universe(grandchild).totalQueryFees;
+            vm.prank(resolver);
+            multiverse.resolve(grandchild, queryId);
+            assertEq(_universe(grandchild).totalQueryFees, poolBefore - (fee < poolBefore ? fee : poolBefore));
+        }
+        assertEq(_universe(grandchild).totalQueryFees, 0);
+        assertEq(grandchildRep.balanceOf(address(multiverse)), 0);
     }
 }
