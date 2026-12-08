@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.35;
 
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import { Multiverse } from "../Multiverse.sol";
 
 /**
@@ -22,6 +24,11 @@ library MultiverseHelpers {
     // This is the divider for the burn depending on losingStakes on a query.
     // If burn ratio is 20% (1/5), then BURN_DIVIDER is 5.
     uint256 internal constant BURN_DIVIDER = 5;
+    // The tips a fork's children carry are capped at this fraction of the forking universe's wREP supply, in
+    // shares: a divisor of 1000 is 0.1%. The cap covers every unpaid tip the universe holds, the forking query's
+    // included. Above it every tip is cut by the same ratio and the excess is donated to the universe's
+    // query-token pool (see ForkLib._capCarriedTips).
+    uint256 internal constant FORK_TIP_CAP_DIVISOR = 1000;
 
     /**
      * @notice Checks that a universe can be operated on directly — it must exist and be Active — and
@@ -41,14 +48,45 @@ library MultiverseHelpers {
         }
     }
 
-    /// @dev Marks a query's fee consumed in this universe's fee aggregate. Saturating: the
-    ///      spawn-time fee split rounds down twice, so a child's carried aggregate can run short of
-    ///      the nominal fee sum by dust.
-    // TODO: rewrite the fee accounting so that it correctly handles dust and rounding issues.
-    function _consumeQueryFee(Multiverse.Universe storage universe, uint256 fee) internal {
+    /// @dev Marks a query's fee consumed in this universe's fee aggregate and returns what it consumed: the fee,
+    ///      or what the aggregate still holds if that is less. The caller pays and burns exactly that amount.
+    ///      The aggregate can run short: a child's copy of it goes through the rate rounded down, so it can lose
+    ///      a wei at every fork level above the universe (see ForkLib._fundChildAndPayForkReporter), while every
+    ///      inherited query keeps its full Query.fee. The clamp takes that shortfall off whichever query
+    ///      resolves last, so every query still resolves. It is only ever the rounding: the tests hold every
+    ///      aggregate within the fork depth, in wei, of the fees its open queries carry, so a ledger bug that
+    ///      the clamp would otherwise absorb fails them.
+    function _consumeQueryFee(Multiverse.Universe storage universe, uint256 fee) internal returns (uint256) {
         uint128 totalQueryFees = universe.totalQueryFees;
+        if (fee > totalQueryFees) fee = totalQueryFees;
+        // At most the aggregate, within uint128.
         // forge-lint: disable-next-line(unsafe-typecast)
-        universe.totalQueryFees = fee >= totalQueryFees ? 0 : totalQueryFees - uint128(fee);
+        universe.totalQueryFees = totalQueryFees - uint128(fee);
+        return fee;
+    }
+
+    /// @dev Marks a query's fee and tips consumed in this universe's fee and tip aggregates and returns the fee
+    ///      consumed (see _consumeQueryFee). A fork rounds the carried tips down together with the aggregate they
+    ///      are paid from (see ForkLib._capCarriedTips), so the tips a universe owes never exceed it, and the
+    ///      subtraction is checked: it reverts if that ever breaks. An untipped query leaves the tip aggregate's
+    ///      slot untouched.
+    function _consumeQueryFeeAndTips(Multiverse.Universe storage universe, uint256 fee, uint256 tips)
+        internal
+        returns (uint256 consumedFee)
+    {
+        consumedFee = _consumeQueryFee(universe, fee);
+        // Tips are REP amounts within uint128.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (tips != 0) universe.totalTips -= uint128(tips);
+    }
+
+    /// @dev What a fork that carried `carried` of the `held` tips carries of `tips`: the same ratio, rounded down.
+    ///      Every query's tips are cut by it, the forking query's at spawn (see
+    ///      ForkLib._fundChildAndPayForkReporter) and an open query's where a child reads them (see
+    ///      Multiverse._carriedTips). A fork that carried all it held cuts nothing, zero included.
+    function _cutTips(uint256 tips, uint256 carried, uint256 held) internal pure returns (uint256) {
+        // A fork that carried less than it held did hold tips, so the divisor is nonzero there.
+        return carried == held ? tips : Math.mulDiv(tips, carried, held);
     }
 
     /// @dev A winning stake's payout: the stake itself plus its pro-rata share of the losing stakes after the burn cut.

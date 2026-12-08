@@ -11,11 +11,13 @@ import { ILituusRep } from "./interfaces/ILituusRep.sol";
 import { ITokenDeployer } from "./interfaces/ITokenDeployer.sol";
 import { IReputationToken } from "./interfaces/IReputationToken.sol";
 import { IQueryFeeController } from "./interfaces/IQueryFeeController.sol";
+import { IQueryTokenizer } from "./interfaces/IQueryTokenizer.sol";
 import { IMultiverse } from "./interfaces/IMultiverse.sol";
 import { IPermit2 } from "./interfaces/IPermit2.sol";
 import { PermitSupport } from "./PermitSupport.sol";
 import { ForkLib } from "./libraries/ForkLib.sol";
 import { MultiverseHelpers } from "./libraries/MultiverseHelpers.sol";
+import { LituusRepMath } from "./libraries/LituusRepMath.sol";
 
 contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     using SafeERC20 for IERC20;
@@ -37,7 +39,8 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     /// @notice Divisor of the cap that bounds the first stake, so no ladder starts closer than two rounds to it.
     uint256 public constant FIRST_STAKE_CAP_DIVISOR = 4;
 
-    uint256 public constant SCALE = 1 ether;
+    /// @notice Fixed-point scale of a vault's rate (1e18); the genesis vault starts at a rate of 1.
+    uint256 public constant SCALE = LituusRepMath.SCALE;
 
     // The genesis universe's id (mirrors its Zoltar id, which is not necessarily 0).
     uint248 public immutable GENESIS_UNIVERSE_ID;
@@ -45,9 +48,9 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     // The ZoltarQuestionData contract is immutable in Zoltar so it can be cached here.
     IZoltarQuestionData public immutable ZOLTAR_QUESTION_DATA;
     IQueryFeeController public immutable QUERY_FEE_CONTROLLER;
-    // The QueryTokenizer allowed to create queries at a tokenizer-supplied price.
-    // One immutable contract serves every universe.
-    address public immutable QUERY_TOKENIZER;
+    // The QueryTokenizer: the only caller allowed to create queries at a tokenizer-supplied price, and the holder
+    // of the query-token pools a fork donates its excess tips to. One immutable contract serves every universe.
+    IQueryTokenizer public immutable QUERY_TOKENIZER;
     // Deploy factory for Lituus wREP tokens and for query tokens.
     ITokenDeployer public immutable TOKEN_DEPLOYER;
 
@@ -102,9 +105,11 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     ///      each; a report writes `lastReportedOutcome` and the shared slot. wREP amounts are bounded by the REP
     ///      max supply (100M * 1e18), comfortably within uint96.
     struct QueryResolution {
-        // The time the query first became reportable in this universe.
-        // Set on createQuery in the origin universe and lazily on the first report() in heir universes
-        // (to the parent's forkTime — the fork moment that created the universe).
+        // The time the query first became reportable in this universe. Set on createQuery in the origin
+        // universe, and in an heir universe on the query's first touch there — report(), tip() or resolve() — to
+        // the parent's forkTime (the fork moment that created the universe). Nonzero marks the record as existing:
+        // the lineage walk (_inheritedQueryProperties) stops at the nearest record by it, so a record must keep
+        // it once set, resolved records included.
         uint48 queryCreateTime;
         // When the latest stake was placed. Each stake reopens the appeal window from this time.
         uint48 lastStakeTime;
@@ -125,6 +130,12 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         uint256 outcome;
         // The outcome of the latest stake. Wins the query if the appeal window lapses unchallenged.
         uint256 lastReportedOutcome;
+        // Tips this universe pays out for the query, in wREP: the tips it inherited, copied in at the first touch
+        // of the local record already cut by every fork they crossed (see _carriedTips), plus the tips placed
+        // here. Paid in full to the first correct reporter, or to the resolver of an unreported query, and
+        // cleared once paid. A forking query's record keeps them as tipped: every child pays them at its spawn,
+        // cut by that fork like every other query's tips (see ForkLib._fundChildAndPayForkReporter).
+        uint128 tips;
         // Stake totals and first reporter per outcome.
         mapping(uint256 outcome => OutcomeStakes) outcomes;
         // Each staker's total per outcome; zeroed when claimed or settled.
@@ -162,9 +173,13 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         uint128 totalMigratedOut;
         // Packed together into one slot; both are REP amounts within uint128.
         // Unconsumed query fees held for this universe, in nominal wREP shares: += at createQuery,
-        // -= when a resolution consumes the fee (reporter/resolver share + burn). At a fork the
-        // aggregate (minus the forking query's own fee) is split into EVERY child at its spawn,
-        // funding inherited queries' resolutions there; the counter carries recursively.
+        // -= when a resolution consumes the fee (reporter/resolver share + burn). Frozen at the universe's fork,
+        // the forking query's fee included. EVERY child copies it at its spawn less that fee, funding inherited
+        // queries' resolutions there; the counter carries recursively. The child resolves the forking query at
+        // spawn and pays its reporter the ramped share of that fee; the rest is never drawn and stays parked
+        // (see ForkLib._fundChildAndPayForkReporter). Each copy can lose a wei to rounding, so a pool can be
+        // short by a wei per fork above it, and a resolution consumes at most what is left
+        // (see MultiverseHelpers._consumeQueryFee).
         uint128 totalQueryFees;
         // The supply for migration at fork, in underlying assets: the contract's entire wREP balance (fees,
         // forking-query stakes, other stakes/winnings) as it stood before the fork, moved into the Zoltar
@@ -175,6 +190,18 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         // burned part stays in here; fee splits move neither (per-world duplicated copies). Kept locally:
         // Zoltar's balance would include foreign flows.
         uint128 unmigratedSupply;
+        // Packed together into one slot; both are REP amounts within uint128.
+        // Unpaid tips this universe holds for its queries, in nominal wREP shares: += at tip, -= when a resolution
+        // pays them out. It always covers the tips its unresolved queries are owed. Rounding at a fork can leave it
+        // a few wei above them: dust that is paid to nobody. Frozen at the universe's fork: all the tips it held
+        // then, the forking query's included.
+        uint128 totalTips;
+        // What this universe's fork carries of totalTips into EVERY child: totalTips capped and rounded down to what
+        // a child's vault mints (see ForkLib._capCarriedTips). Zero until the universe forks holding tips.
+        // carriedTips / totalTips is the cut every query's tips took at this fork, the forking query's too. A child
+        // pays the forking query's cut tips to its reporter at spawn and keeps the rest as its own totalTips. Kept
+        // as the amount rather than as a precomputed scale, so the cut rounds only once (see _carriedTips).
+        uint128 carriedTips;
     }
 
     /* ================================================ VARIABLES ================================================ */
@@ -212,13 +239,16 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     /// @notice A child universe was spawned for one outcome of a forking universe.
     event ChildUniverseSpawned(uint248 indexed parentUniverseId, uint248 indexed childUniverseId, uint256 outcome);
     event StakeClaimed(address indexed reporter, uint248 indexed universeId, uint256 indexed queryId, uint256 payout);
-    // The first correct reporter's share of the query fee, paid when the escalation game resolves.
+    // The first correct reporter's share of the query fee (`amount`) and the query's tips (`tips`), paid when the
+    // escalation game resolves. For a forking query each child pays it at its spawn, with the tips cut by the
+    // fork like every other query's.
     event ReporterRewardPaid(
-        address indexed reporter, uint248 indexed universeId, uint256 indexed queryId, uint256 amount
+        address indexed reporter, uint248 indexed universeId, uint256 indexed queryId, uint256 amount, uint256 tips
     );
-    // The resolver's share of the query fee for resolving an unreported query INVALID after expiry.
+    // The resolver's share of the query fee (`amount`) and the query's tips (`tips`), for resolving an unreported
+    // query INVALID after expiry.
     event ResolverRewardPaid(
-        address indexed resolver, uint248 indexed universeId, uint256 indexed queryId, uint256 amount
+        address indexed resolver, uint248 indexed universeId, uint256 indexed queryId, uint256 amount, uint256 tips
     );
     // Wallet wREP migrated out of a forking universe into one of its children, counted as a vote in `assets`.
     event Migrated(address indexed holder, uint248 indexed universeId, uint248 indexed childUniverseId, uint256 assets);
@@ -230,6 +260,13 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         uint256 queryId,
         uint256 assets
     );
+    // A tip placed on an unreported query, paid to its first correct reporter (or its resolver if none reports).
+    event QueryTipped(address indexed tipper, uint248 indexed universeId, uint256 indexed queryId, uint256 amount);
+    // A fork cut the tips its children carry from `tips` down to `carried`: by the cap, by the rounding to whole
+    // child shares, or both. `tips` is every unpaid tip the universe held, the forking query's included.
+    // `donated` is the amount of the excess above the cap given to the universe's query-token pool: all of it, or
+    // zero if the universe has no query tokens (the excess then stays parked and no child draws it).
+    event TipsCapped(uint248 indexed universeId, uint256 tips, uint256 carried, uint256 donated);
 
     /* ================================================= ERRORS ================================================== */
     error ZeroAddress();
@@ -258,6 +295,8 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     error NotAWinningOutcome();
     error InvalidClaimBatch();
     error OnlyQueryTokenizer();
+    error ZeroTip();
+    error QueryAlreadyReported();
 
     /* =============================================== CONSTRUCTOR =============================================== */
     /**
@@ -275,7 +314,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         IZoltar _zoltar,
         uint248 _initialZoltarUniverseId,
         IQueryFeeController _queryFeeController,
-        address _queryTokenizer,
+        IQueryTokenizer _queryTokenizer,
         ITokenDeployer _tokenDeployer,
         IPermit2 _permit2,
         uint256 _migrationDuration,
@@ -286,7 +325,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         REPORTING_PERIOD = _reportingPeriod;
         APPEAL_PERIOD = _appealPeriod;
         QUERY_TOKENIZER = _queryTokenizer;
-        if (QUERY_TOKENIZER == address(0)) revert ZeroAddress();
+        if (address(QUERY_TOKENIZER) == address(0)) revert ZeroAddress();
         TOKEN_DEPLOYER = _tokenDeployer;
         if (address(TOKEN_DEPLOYER) == address(0)) revert ZeroAddress();
         ZOLTAR = _zoltar;
@@ -397,8 +436,9 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
 
     /* ============================================ PERMIT FUNCTIONS ============================================= */
     /**
-     * @notice Applies the caller's ERC-2612 permit on a universe's wREP in favor of this contract, so a fee or
-     *         a stake can be approved and paid in one multicall: [permitRep, createQuery] or [permitRep, report].
+     * @notice Applies the caller's ERC-2612 permit on a universe's wREP in favor of this contract, so a fee, a
+     *         stake or a tip can be approved and paid in one multicall: [permitRep, createQuery],
+     *         [permitRep, report] or [permitRep, tip].
      * @dev A permit somebody else already submitted goes through as long as the allowance it set is in place;
      *      anything that leaves the allowance short of `value` reverts with PermitNotEffective.
      * @param universeId The universe whose wREP the permit is for.
@@ -561,7 +601,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         uint256 fee,
         address creator
     ) external nonReentrant {
-        if (msg.sender != QUERY_TOKENIZER) revert OnlyQueryTokenizer();
+        if (msg.sender != address(QUERY_TOKENIZER)) revert OnlyQueryTokenizer();
         _checkUniverseState(universeId);
 
         if (numberOfOutcomes < MIN_OUTCOMES) revert InvalidNumberOfOutcomes();
@@ -626,15 +666,18 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
      * @param outcome The reported outcome (1..numberOfOutcomes, or INVALID).
      */
     function report(uint248 universeId, uint256 queryId, uint256 outcome) external nonReentrant {
-        (Universe storage universe, QueryResolution storage resolution, uint48 queryCreateTime) =
+        (Universe storage universe, QueryResolution storage resolution, uint48 queryCreateTime, uint128 inheritedTips) =
             _checkReportable(universeId, queryId, outcome);
         uint16 stakeCount = resolution.stakeCount;
 
         uint256 cap = resolution.cap;
         if (stakeCount == 0) {
-            // Only a query without a stake can lack a local record: the first touch of an inherited query stores
-            // the clock it inherited (for any other query this rewrites the same value).
-            resolution.queryCreateTime = queryCreateTime;
+            // First touch of an inherited query: anchor the record's clock and store the tips it inherited. A
+            // record that already exists (the origin's, or one a tip anchored) holds its own clock and tips.
+            if (resolution.queryCreateTime == 0) {
+                resolution.queryCreateTime = queryCreateTime;
+                if (inheritedTips != 0) resolution.tips = inheritedTips;
+            }
             // Freeze the per-outcome cap: the whole ladder is measured against this one value.
             // a fraction of the REP supply, bounded by max supply (100M * 1e18), within uint96
             cap = _capShares(universe.repToken, universeId);
@@ -671,7 +714,14 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
             // The second outcome at the cap means two sides each hold 1% of the supply: the query forks.
             if (outcomesAtCap == 2) {
                 ForkLib.forkLituusUniverse(
-                    universes, queries, queryResolutions, ZOLTAR, ZOLTAR_QUESTION_DATA, universeId, queryId
+                    universes,
+                    queries,
+                    queryResolutions,
+                    ZOLTAR,
+                    ZOLTAR_QUESTION_DATA,
+                    QUERY_TOKENIZER,
+                    universeId,
+                    queryId
                 );
             }
         }
@@ -702,13 +752,11 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         QueryResolution storage resolution = queryResolutions[universeId][queryId];
         if (resolution.outcome != UNRESOLVED) revert QueryAlreadyResolved();
 
-        // A query resolved in an ancestor is inherited by this lineage (via getOutcome) and must not be
-        // resolved again. Only the first touch of an inherited query (no local record yet) needs the walk.
-        if (resolution.queryCreateTime == 0 && _findResolution(universeId, queryId) != UNRESOLVED) {
-            revert QueryAlreadyResolved();
-        }
-
-        uint48 queryCreateTime = _getAndUpdateQueryCreateTime(universeId, queryId);
+        (uint48 queryCreateTime, uint128 inheritedTips) = _inheritedQueryProperties(universeId, queryId);
+        // A first touch anchors the record's clock, which a resolved record keeps: descendants find their nearest
+        // record by it. The inherited tips are not stored: a first touch here resolves INVALID, paying them, or
+        // reverts.
+        if (resolution.queryCreateTime == 0) resolution.queryCreateTime = queryCreateTime;
 
         if (resolution.stakeCount == 0 && queryCreateTime + REPORTING_PERIOD < block.timestamp) {
             // if the report period has passed and the query was not reported on then resolve the query as INVALID
@@ -716,15 +764,22 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
             // query that was not reported on within the window restarted at the fork.
             resolution.outcome = INVALID;
 
+            // The tips are the resolver's in full, with no ramp: nobody reported, so nobody else earned them. They
+            // are the stored tips, or on a first touch the inherited ones (one of the two is always zero).
+            uint128 storedTips = resolution.tips;
+            uint128 tips = storedTips + inheritedTips;
+            // The fee this universe still holds for the query: the whole fee unless its pool ran short, by at most
+            // a wei per fork above it (see MultiverseHelpers._consumeQueryFee).
+            uint256 queryFee = MultiverseHelpers._consumeQueryFeeAndTips(universe, queries[queryId].fee, tips);
             // The resolver setting this query to INVALID earns a share of the fee
             // that ramps from 0 at the reporting deadline to the full fee three days later, then stays
             // whole with no deadline.
-            uint256 queryFee = queries[queryId].fee;
             uint256 resolverPay = _timeBasedFeeShare(queryFee, block.timestamp - (queryCreateTime + REPORTING_PERIOD));
             uint256 profit = queryFee - resolverPay;
-            MultiverseHelpers._consumeQueryFee(universe, queryFee);
-            emit ResolverRewardPaid(msg.sender, universeId, queryId, resolverPay);
-            universe.repToken.safeTransfer(msg.sender, resolverPay);
+            // Paid out: clearing the record earns the storage refund (nothing reads a resolved query's tips).
+            if (storedTips != 0) resolution.tips = 0;
+            emit ResolverRewardPaid(msg.sender, universeId, queryId, resolverPay, tips);
+            universe.repToken.safeTransfer(msg.sender, resolverPay + tips);
             // The unpaid fee remainder is the query's profit: burned as wREP and recorded for the fee
             // controller, the same as on the stakes path.
             if (profit > 0) {
@@ -752,8 +807,57 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         // natively in the meantime, mirror that fork now, in this same tx, right after the resolution.
         if (ZOLTAR.getForkTime(universeId) != 0) {
             // queryCount++ passes the current count as the new query's id, then advances it before the library runs.
-            ForkLib.mirrorZoltarFork(universes, queries, queryResolutions, ZOLTAR, universeId, queryCount++);
+            ForkLib.mirrorZoltarFork(
+                universes, queries, queryResolutions, ZOLTAR, QUERY_TOKENIZER, universeId, queryCount++
+            );
         }
+    }
+
+    /**
+     * @notice Tips a query's first correct reporter, in the universe's wREP.
+     * @dev The universe must exist and be Active. A tip can be placed while the query has no report in this
+     *      universe and its reporting window is still open — the same window a first report must land in.
+     *      The tips are paid in full, with no ramp, to the first reporter of the winning outcome, or to the
+     *      resolver if the query expires unreported and resolves INVALID. An inherited query carries the
+     *      tips placed in its ancestors (copied into the local record at its first touch) and can be tipped
+     *      again here while it has no report in this universe; those tips stay local to this universe.
+     *      A fork carries the tips of its queries into every child only up to 0.1% of the universe's wREP supply
+     *      in total, the tips of the query it forks on included: above that each is cut by the same ratio and
+     *      the excess goes to the universe's query-token pool (see ForkLib._capCarriedTips). Under the cap a
+     *      carried tip can still lose a wei at a fork, to rounding. Each child pays the forking query's cut tips
+     *      to the first reporter of its outcome at its spawn.
+     * @param universeId The universe to tip in.
+     * @param queryId The query being tipped.
+     * @param amount The tip, in the universe's wREP.
+     */
+    function tip(uint248 universeId, uint256 queryId, uint256 amount) external nonReentrant {
+        // Tips can only be placed in an existing and active universe.
+        Universe storage universe = _checkUniverseState(universeId);
+        if (queryId >= queryCount) revert InvalidQuery();
+        if (amount == 0) revert ZeroTip();
+
+        QueryResolution storage resolution = queryResolutions[universeId][queryId];
+        if (resolution.outcome != UNRESOLVED) revert QueryAlreadyResolved();
+        // Tips are for the first report, so they close with the first stake (checked before the lineage walk,
+        // which it doesn't need) or with the reporting window.
+        if (resolution.stakeCount != 0) revert QueryAlreadyReported();
+
+        (uint48 queryCreateTime, uint128 inheritedTips) = _inheritedQueryProperties(universeId, queryId);
+        if (queryCreateTime + REPORTING_PERIOD < block.timestamp) revert QueryExpired();
+
+        // A first touch anchors the record: its clock now, its inherited tips with the new tip below.
+        if (resolution.queryCreateTime == 0) resolution.queryCreateTime = queryCreateTime;
+
+        // Take the tip: plain allowance, or the caller's Permit2 allowance (see PermitSupport).
+        _pull(universe.repToken, amount);
+        // On a first touch the record held no tips, otherwise nothing is inherited: one write covers both.
+        // Tips are REP amounts within uint128.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        resolution.tips += inheritedTips + uint128(amount);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        universe.totalTips += uint128(amount);
+
+        emit QueryTipped(msg.sender, universeId, queryId, amount);
     }
 
     /**
@@ -854,7 +958,8 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
      *
      *      `profit` is the wREP removed from circulation: 20% of the losing stakes
      *      (`totalLoserStakes / BURN_DIVIDER`) plus the unpaid fee remainder (`fee - reporterPay`).
-     *      The reporter reward is pushed here via `safeTransfer`.
+     *      The reporter reward is pushed here via `safeTransfer`, together with the query's tips, which are
+     *      paid in full and are not profit.
      *
      *      Winner stake refunds and their proportional share of the remaining 80% of losing stakes
      *      are NOT settled here — those are claimed separately through claim() (except the case of
@@ -872,9 +977,13 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         address reporter = winnerStakes.firstReporter;
         uint48 reportingTimestamp = winnerStakes.firstReportTime;
 
-        uint256 queryFee = queries[queryId].fee;
-        // Per-universe queryCreateTime: createQuery sets it for the origin universe and report()
-        // lazily sets it to the parent's forkTime for heir universes on first report.
+        // The tips go to the first correct reporter in full, with no ramp. They are not profit: never burned.
+        uint256 tips = resolution.tips;
+        // The fee this universe still holds for the query: the whole fee unless its pool ran short, by at most a
+        // wei per fork above it (see MultiverseHelpers._consumeQueryFee).
+        uint256 queryFee = MultiverseHelpers._consumeQueryFeeAndTips(universes[universeId], queries[queryId].fee, tips);
+        // Per-universe queryCreateTime: createQuery sets it for the origin universe, and the query's first touch
+        // in an heir universe (report(), tip() or resolve()) sets it to the parent's forkTime.
         uint48 queryCreateTime = resolution.queryCreateTime;
 
         uint256 totalLoserStakes = totalStaked - winnerOutcomeStaked;
@@ -884,23 +993,24 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         uint256 loserBurn = totalLoserStakes / BURN_DIVIDER;
         uint256 profit = loserBurn + (queryFee - reporterPay);
 
-        MultiverseHelpers._consumeQueryFee(universes[universeId], queryFee);
+        // Paid out: clearing the record earns the storage refund (nothing reads a resolved query's tips).
+        if (tips != 0) resolution.tips = 0;
 
         ILituusRep repToken = universes[universeId].repToken;
 
-        emit ReporterRewardPaid(reporter, universeId, queryId, reporterPay);
+        emit ReporterRewardPaid(reporter, universeId, queryId, reporterPay, tips);
         // Consecutive reports must differ, so no-losers <=> exactly one stake: settle the sole winner
-        // here in one transfer (bond refund + reporter reward) instead of requiring a claim() call.
+        // here in one transfer (bond refund + reporter reward + tips) instead of requiring a claim() call.
         // The two events stay separate so StakeClaimed payouts don't include a fee reward.
         // TODO: maybe claim the first reporter reward instead of pushing it
         if (resolution.stakeCount == 1) {
             resolution.userStakes[reporter][winnerOutcome] = 0; // zeroed marks the stake settled
             emit StakeClaimed(reporter, universeId, queryId, totalStaked);
-            repToken.safeTransfer(reporter, reporterPay + totalStaked);
+            repToken.safeTransfer(reporter, reporterPay + totalStaked + tips);
         }
         // with more than one stake, even the rewarded reporter must claim their bond separately
         else {
-            repToken.safeTransfer(reporter, reporterPay);
+            repToken.safeTransfer(reporter, reporterPay + tips);
         }
         // Burn the recorded profit as wREP: the burned fifth of the losing stakes plus the unpaid
         // fee remainder. Destroying shares while the asset ledger is untouched raises the
@@ -949,6 +1059,27 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         // favorite-child descendant, if any.
         if (queryId >= queryCount) revert InvalidQuery();
         return _findResolution(universeId, queryId);
+    }
+
+    /**
+     * @notice Returns the tips a query pays out in a given universe: the tips inherited from its lineage, after
+     *         the cuts of the forks they crossed, plus the tips placed there.
+     * @dev Only an Active universe pays tips: a forked one pays them in its children, so it reads zero. Zero
+     *      too once the query is resolved along the universe's lineage. Reverts if the universe does not exist,
+     *      the query does not exist, or the (Active) universe did not inherit the query.
+     * @param universeId The universe to read the tips in.
+     * @param queryId The query to read.
+     * @return The tips the first correct reporter (or the resolver of an unreported query) would receive.
+     */
+    function getTips(uint248 universeId, uint256 queryId) external view returns (uint256) {
+        UniverseState universeState = universes[universeId].universeState;
+        if (universeState == UniverseState.NotExisting) revert InvalidUniverse();
+        if (queryId >= queryCount) revert InvalidQuery();
+        if (universeState != UniverseState.Active) return 0;
+        if (_findResolution(universeId, queryId) != UNRESOLVED) return 0;
+        // The stored tips, or before the first touch the inherited ones (one of the two is always zero).
+        (, uint128 inheritedTips) = _inheritedQueryProperties(universeId, queryId);
+        return queryResolutions[universeId][queryId].tips + inheritedTips;
     }
 
     /**
@@ -1007,7 +1138,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         view
         returns (uint256 requiredStake)
     {
-        (Universe storage universe, QueryResolution storage resolution,) =
+        (Universe storage universe, QueryResolution storage resolution,,) =
             _checkReportable(universeId, queryId, outcome);
 
         // Before the first report the cap is not frozen yet: quote against the one report() would freeze now.
@@ -1082,25 +1213,6 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         }
     }
 
-    /**
-     * @notice Returns whether `ancestorId` is `universeId` itself or one of its ancestors in the fork tree.
-     * @dev Walks the parent chain from `universeId` up to the root — the genesis, which is checked
-     *      against `ancestorId` in its own right before ending the walk.
-     */
-    function _isSelfOrAncestor(uint248 ancestorId, uint248 universeId) internal view returns (bool isAncestor) {
-        uint248 currentId = universeId;
-        while (true) {
-            if (currentId == ancestorId) {
-                return true;
-            }
-            // Every parent chain terminates at the genesis.
-            if (currentId == GENESIS_UNIVERSE_ID) {
-                return false;
-            }
-            currentId = universes[currentId].parent;
-        }
-    }
-
     /// @dev Rounds `amount` to the nearest step of the halving sequence cap, cap/2, cap/4, ... in log space:
     ///      the chosen step is never more than a factor of sqrt(2) away from `amount`. A first stake on a step keeps
     ///      every later stake on a step, so the leading outcomes land exactly on the cap. Requires `amount <= cap`.
@@ -1116,12 +1228,17 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     ///      along the lineage, the outcome is valid, this universe inherited the query, and the report lands in
     ///      the reporting window (first report) or the appeal window (later ones). The stake-specific gate
     ///      (CannotStakeOnOutcome) lives in _requiredStake, which both also share. Returns the query's clock in
-    ///      this universe, inherited from the lineage when there is no local record yet; storing it is the
-    ///      caller's.
+    ///      this universe, inherited from the lineage when there is no local record yet, and the tips inherited
+    ///      with it (zero when the local record exists); storing them is the caller's.
     function _checkReportable(uint248 universeId, uint256 queryId, uint256 outcome)
         internal
         view
-        returns (Universe storage universe, QueryResolution storage resolution, uint48 queryCreateTime)
+        returns (
+            Universe storage universe,
+            QueryResolution storage resolution,
+            uint48 queryCreateTime,
+            uint128 inheritedTips
+        )
     {
         // Reports can only be placed in an existing and active universe.
         universe = _checkUniverseState(universeId);
@@ -1134,14 +1251,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         if (outcome == UNRESOLVED) revert InvalidOutcome();
         if ((outcome > queries[queryId].numberOfOutcomes) && (outcome != INVALID)) revert InvalidOutcome();
 
-        // A query resolved in an ancestor universe is inherited by this lineage (via getOutcome), so it
-        // cannot be reported on again here. The ancestor set is fixed per lineage, so this only needs to
-        // be checked on the first touch of an inherited query (no local record yet).
-        if (resolution.queryCreateTime == 0 && _findResolution(universeId, queryId) != UNRESOLVED) {
-            revert QueryAlreadyResolved();
-        }
-
-        queryCreateTime = _inheritedQueryCreateTime(universeId, queryId);
+        (queryCreateTime, inheritedTips) = _inheritedQueryProperties(universeId, queryId);
 
         if (resolution.stakeCount == 0) {
             // check that the reporting window for the query is not over yet
@@ -1330,7 +1440,9 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
      */
     function mirrorZoltarFork(uint248 universeId) external nonReentrant {
         // queryCount++ passes the current count as the new query's id, then advances it before the library runs.
-        ForkLib.mirrorZoltarFork(universes, queries, queryResolutions, ZOLTAR, universeId, queryCount++);
+        ForkLib.mirrorZoltarFork(
+            universes, queries, queryResolutions, ZOLTAR, QUERY_TOKENIZER, universeId, queryCount++
+        );
     }
 
     /* =========================================== INTERNAL HELPERS ============================================== */
@@ -1345,51 +1457,86 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     }
 
     /**
-     * @notice Returns when a query became reportable in a universe, without storing anything.
-     * @dev If the local record already has a create time, returns it. Otherwise the query can only be
-     *      acted on here if it was inherited through a fork, i.e. its origin universe is an ancestor of
-     *      this one — enforced by walking the parent chain. Its reportable time is then the parent's
-     *      forkTime: the moment of the fork that carried the query in. Every unresolved query restarts
-     *      here with a full window at the fork, whatever state its ancestor record was frozen in — those
-     *      stakes stay in the ancestor record, refundable through migrateStake.
-     * @param universeId The universe the query is being acted on in.
+     * @notice Returns when a query became reportable in a universe and the tips it inherited, without storing
+     *         anything. Reverts if the query is not open to acting on here.
+     * @dev If the local record already has a create time, returns it (and no tips: the record holds its own).
+     *      Otherwise one walk up the parent chain to the nearest ancestor holding a record of the query decides
+     *      everything, because the callers act on an Active universe, which has no descendants and, if
+     *      canonical, is the canonicalHeir — so the lineage to check is exactly its ancestors:
+     *      - The record is resolved: the query is resolved for this lineage (QueryAlreadyResolved). Nothing
+     *        above it needs checking: an ancestor resolves a query only before it forks, so any record below it
+     *        was created later — rejected by this same check, or created resolved (a forking query's spawn).
+     *      - The record is open: the query was inherited, and its tips are complete — every record copies its
+     *        inherited tips at its first touch, and an ancestor is frozen once it forks. They reach this universe
+     *        cut by every fork between the record and here that carried less than its whole tip aggregate (see
+     *        _carriedTips).
+     *      - No record up to the genesis: the query was not inherited (QueryNotInherited).
+     *      The reportable time is the parent's forkTime: the moment of the fork that carried the query in. Every
+     *      unresolved query restarts here with a full window at the fork, whatever state its ancestor record was
+     *      frozen in — those stakes stay in the ancestor record, refundable through migrateStake.
+     * @param universeId The (Active) universe the query is being acted on in.
      * @param queryId The query in question.
      * @return queryCreateTime The timestamp the query became reportable in this universe.
+     * @return inheritedTips The tips inherited from the lineage, after the forks' cuts; zero when the local record
+     *         already exists (it holds its own, which the caller reads from the record).
      */
-    function _inheritedQueryCreateTime(uint248 universeId, uint256 queryId)
+    function _inheritedQueryProperties(uint248 universeId, uint256 queryId)
         internal
         view
-        returns (uint48 queryCreateTime)
+        returns (uint48 queryCreateTime, uint128 inheritedTips)
     {
         queryCreateTime = queryResolutions[universeId][queryId].queryCreateTime;
-        if (queryCreateTime != 0) return queryCreateTime;
-        // The query was not created in this universe, so it is only available here if this universe
-        // descends from the query's origin universe. New queries cannot be created in a forked (ancestor)
-        // universe, so an origin-is-ancestor match guarantees the query was genuinely inherited.
-        if (!_isSelfOrAncestor(queries[queryId].originUniverse, universeId)) {
-            revert QueryNotInherited();
+        if (queryCreateTime != 0) return (queryCreateTime, 0);
+        // The genesis has no parent: a query it lacks a record for is not inherited.
+        if (universeId == GENESIS_UNIVERSE_ID) revert QueryNotInherited();
+        uint248 parentId = universes[universeId].parent;
+        uint248 currentId = parentId;
+        while (true) {
+            QueryResolution storage ancestorResolution = queryResolutions[currentId][queryId];
+            if (ancestorResolution.queryCreateTime != 0) {
+                if (ancestorResolution.outcome != UNRESOLVED) revert QueryAlreadyResolved();
+                uint256 tips = ancestorResolution.tips;
+                // What reaches this universe of the record's tips: at most the record's tips, within uint128.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                if (tips != 0) inheritedTips = uint128(_carriedTips(parentId, currentId, tips));
+                return (universes[parentId].forkTime, inheritedTips);
+            }
+            // Every parent chain terminates at the genesis.
+            if (currentId == GENESIS_UNIVERSE_ID) revert QueryNotInherited();
+            currentId = universes[currentId].parent;
         }
-        // The query becomes reportable in this universe at the moment of the fork that carried it in:
-        // the parent's forkTime (this universe's own forkTime is 0 until it forks itself). The genesis
-        // has no parent and never reaches here: a query it lacks a record for is not inherited.
-        queryCreateTime = universes[universes[universeId].parent].forkTime;
     }
 
     /**
-     * @notice Returns when a query became reportable in a universe, setting it lazily on first access.
-     * @dev See _inheritedQueryCreateTime for the rule; this stores the inherited clock in the local
-     *      record so the query's window is anchored for good in this universe.
-     * @param universeId The universe the query is being acted on in.
-     * @param queryId The query in question.
-     * @return queryCreateTime The timestamp the query became reportable in this universe.
+     * @notice Returns what the children of a forked universe carry of tips recorded in it or in one of its
+     *         ancestors.
+     * @dev The tips crossed the fork of every universe from the record holder down to `universeId`. Each fork
+     *      carried carriedTips of the totalTips it held: the cap can take a part, and rounding the aggregate down
+     *      to what a child's vault mints for it can take a wei (see ForkLib._capCarriedTips). Each open query's
+     *      tips are cut by that same ratio, carriedTips / totalTips, rounded down (MultiverseHelpers._cutTips),
+     *      as the forking query's were at spawn. So a query never gets more than
+     *      its exact share of the aggregate its child starts with, and loses less than a wei to the rounding of
+     *      a cut. The tips owed in a child therefore never add up to more than its aggregate: what the rounding
+     *      takes off the queries stays there as dust, and no payout runs short. A fork that carried its whole
+     *      aggregate cuts nothing (carriedTips == totalTips, zero included). The cuts apply in the order the forks
+     *      happened. Rounding makes the order matter by a wei, and this order gives a descendant the same amount
+     *      whether or not a universe in between touched the query (its record then holds the tips cut so far).
+     *      The cut is the ratio of the two stored amounts, applied in one mulDiv, rather than a fixed-point scale
+     *      stored at the fork (carriedTips * 1e18 / totalTips). Such a scale is rounded down when it is stored and the
+     *      product is rounded again when it is applied, and the first rounding is multiplied by the tips: a
+     *      query would lose up to a wei per whole REP of its tips at every cut. The ratio rounds once, so the
+     *      loss stays under a wei per cut whatever the size. It also needs no scale constant, and a fork with
+     *      no tips stores nothing, where a scale would be written at every fork. The price is about a hundred
+     *      gas more per cut than multiplying by a stored scale, paid once at a query's first touch in a universe.
+     * @param universeId The forked universe whose children carry the tips.
+     * @param recordHolderId The universe holding the record: `universeId` or one of its ancestors.
+     * @param tips The record's tips.
+     * @return The tips carried into the children of `universeId`.
      */
-    function _getAndUpdateQueryCreateTime(uint248 universeId, uint256 queryId)
-        internal
-        returns (uint48 queryCreateTime)
-    {
-        QueryResolution storage resolution = queryResolutions[universeId][queryId];
-        if (resolution.queryCreateTime != 0) return resolution.queryCreateTime;
-        queryCreateTime = _inheritedQueryCreateTime(universeId, queryId);
-        resolution.queryCreateTime = queryCreateTime;
+    function _carriedTips(uint248 universeId, uint248 recordHolderId, uint256 tips) internal view returns (uint256) {
+        Universe storage universe = universes[universeId];
+        // The earlier forks first: climb to the record holder, then cut on the way back down.
+        if (universeId != recordHolderId) tips = _carriedTips(universe.parent, recordHolderId, tips);
+        return MultiverseHelpers._cutTips(tips, universe.carriedTips, universe.totalTips);
     }
 }
