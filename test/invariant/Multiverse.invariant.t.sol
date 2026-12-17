@@ -17,9 +17,9 @@ contract MultiverseInvariantTest is MultiverseDeployFixture {
     // Per-account balance pinned so the TOTAL underlying supply is exactly the contract's
     // documented REP domain (100M * 1e18 = 1e26, see the uint96 note on QueryResolution in
     // src/Multiverse.sol): 4 funded accounts (handler + 3 actors) x 2.5e25. Each outcome's stakes
-    // are capped at 1% of the supply (1e24) and a fork triggers once two outcomes reach it, so a
-    // query's total staked stays orders of magnitude under the uint96 max (~7.9e28), keeping the
-    // contract's uint96 stake fields lossless.
+    // are capped at half of Zoltar's fork bond, 2.5% of the supply (2.5e24), and a fork triggers
+    // once two outcomes reach it, so a query's total staked stays orders of magnitude under the
+    // uint96 max (~7.9e28), keeping the contract's uint96 stake fields lossless.
     uint256 internal constant HANDLER_REP_BALANCE = 2.5e25;
     uint256 internal constant ACTOR_COUNT = 3;
 

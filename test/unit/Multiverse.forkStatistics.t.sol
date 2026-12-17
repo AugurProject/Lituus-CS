@@ -572,7 +572,7 @@ contract MultiverseForkStatisticsTest is ForkStatisticsFixtures {
         _warpToWindow(44, 0);
         _forkGenesisWithPreview();
         uint248 childA = _spawn(GENESIS_UID, OUTCOME_A);
-        _fundUserInChild(OUTCOME_A, 400 ether);
+        _fundUserInChild(OUTCOME_A, 160 ether);
 
         _warpToWindow(49, 0);
         (uint256 nestedQueryId,) = _createQueryIn(childA);

@@ -200,7 +200,7 @@ contract MultiverseCreateQueryTest is MultiverseFixtures {
     function test_RevertWhen_InsufficientAllowance() public {
         address noAllowance = makeAddr("noAllowance");
         // Fund with REP from the genesis pool but do NOT approve the multiverse to spend it.
-        uint256 amount = 100 ether;
+        uint256 amount = 40 ether;
         underlying.transfer(noAllowance, amount);
         vm.startPrank(noAllowance);
         underlying.approve(address(genesisRep), type(uint256).max);

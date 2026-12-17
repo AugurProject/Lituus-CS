@@ -1,11 +1,17 @@
 {
-  "lib\\forge-std": {
+  "lib/AugurForkingLayer": {
+    "branch": {
+      "name": "main",
+      "rev": "5e4b6ebc5ea57c55506a9bda5ec50391213c88e9"
+    }
+  },
+  "lib/forge-std": {
     "tag": {
       "name": "v1.14.0",
       "rev": "1801b0541f4fda118a10798fd3486bb7051c5dd6"
     }
   },
-  "lib\\openzeppelin-contracts": {
+  "lib/openzeppelin-contracts": {
     "tag": {
       "name": "v5.6.1",
       "rev": "5fd1781b1454fd1ef8e722282f86f9293cacf256"

@@ -24,7 +24,7 @@ import { UniverseView } from "../utils/UniverseReader.sol";
 ///      before the fork; their pool is the tokenizer's, outside the pot. The carried query is tipped above the
 ///      fork's tip cap, so the fork cuts its tips to the cap and donates the excess to that pool.
 contract MultiverseForkInvariantTest is MultiverseDeployFixture {
-    uint256 internal constant ACTOR_REP_BALANCE = 1000 ether;
+    uint256 internal constant ACTOR_REP_BALANCE = 400 ether;
     uint256 internal constant ACTOR_COUNT = 3;
     uint256 internal constant TOKENS_PER_ACTOR = 2;
     // Tips on the forking query and on a query left unreported at the fork. The fork caps what its children carry
@@ -54,10 +54,10 @@ contract MultiverseForkInvariantTest is MultiverseDeployFixture {
     uint256 internal forkShareAtFork;
     uint256 internal tippedShareAtFork;
 
-    /// @dev 3200 ether (the actors' balances plus a 200 ether pool remainder) so the per-outcome cap is
+    /// @dev 1280 ether (the actors' balances plus an 80 ether pool remainder) so the per-outcome cap is
     ///      32 ether and the default fee sits on the cap grid, like the functional suites.
     function _genesisSupply() internal pure override returns (uint256) {
-        return ACTOR_COUNT * ACTOR_REP_BALANCE + 200 ether;
+        return ACTOR_COUNT * ACTOR_REP_BALANCE + 80 ether;
     }
 
     /// @dev The tokenizer is one more contract before the Multiverse.
@@ -100,7 +100,7 @@ contract MultiverseForkInvariantTest is MultiverseDeployFixture {
             vm.prank(actors[i]);
             tokenizer.mint(GENESIS_UID, TOKENS_PER_ACTOR);
         }
-        assertEq(_capWrep(), 32 * DEFAULT_FEE);
+        assertEq(_capWrep(), _fixtureCap());
         tokensAtFork = ACTOR_COUNT * TOKENS_PER_ACTOR;
         uint256 poolBeforeFork = tokenizer.pooledRep(GENESIS_UID);
 
@@ -118,7 +118,7 @@ contract MultiverseForkInvariantTest is MultiverseDeployFixture {
         multiverse.tip(GENESIS_UID, tippedQueryId, TIPPED_TIP);
 
         // actor0 and actor1 alternate A and B to the cap, actor2 holds a stake on C that never gets there.
-        uint256 forkThreshold = zoltar.getForkThreshold(GENESIS_UID);
+        uint256 forkThreshold = zoltar.getForkThresholdAttoRep(GENESIS_UID);
         forkQueryId = multiverse.queryCount();
         vm.prank(actors[0]);
         multiverse.createQuery(GENESIS_UID, DEFAULT_QUESTION, DEFAULT_NUMBER_OF_OUTCOMES);
@@ -143,9 +143,9 @@ contract MultiverseForkInvariantTest is MultiverseDeployFixture {
         // Both queries' tips are under the cap, the forking query's included.
         assertEq(poolAtFork, poolBeforeFork + TIPPED_TIP + FORK_TIP - tipCapAtFork);
         averageAtFork = poolAtFork / tokensAtFork;
-        parkedAtFork = zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID);
+        parkedAtFork = zoltar.getMigrationRepBalanceAttoRep(address(multiverse), GENESIS_UID);
         potAtFork = _universe(GENESIS_UID).unmigratedSupply;
-        assertEq(potAtFork, parkedAtFork + forkThreshold / zoltar.FORK_BURN_DIVISOR());
+        assertEq(potAtFork, parkedAtFork + forkThreshold / zoltar.forkBurnDivisor());
 
         handler = new MultiverseForkHandler(
             multiverse,
@@ -229,9 +229,9 @@ contract MultiverseForkInvariantTest is MultiverseDeployFixture {
     /// @dev No child ever draws more than the whole parked balance from the Zoltar credit, whatever it was
     ///      paid out of it.
     function invariant_NoChildDrawsPastTheParkedBalance() public view {
-        uint256 parked = zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID);
+        uint256 parked = zoltar.getMigrationRepBalanceAttoRep(address(multiverse), GENESIS_UID);
         for (uint256 i = 0; i < handler.outcomesLength(); ++i) {
-            assertLe(zoltar.splitPerChild(address(multiverse), GENESIS_UID, handler.outcomeAt(i)), parked);
+            assertLe(_childMigrationRepAmount(address(multiverse), GENESIS_UID, handler.outcomeAt(i)), parked);
         }
     }
 

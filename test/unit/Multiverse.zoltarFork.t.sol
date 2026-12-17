@@ -53,7 +53,7 @@ contract MultiverseZoltarForkTest is MultiverseFixtures {
         assertTrue(genesisRep.unwrapPaused());
         assertEq(genesisRep.balanceOf(address(multiverse)), 0);
         assertEq(u.unmigratedSupply, potExpected);
-        assertEq(zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID), potExpected);
+        assertEq(zoltar.getMigrationRepBalanceAttoRep(address(multiverse), GENESIS_UID), potExpected);
         assertEq(u.totalQueryFees, feesExpected);
         // The forking universe itself never resolves its own fork question.
         assertEq(multiverse.getOutcome(GENESIS_UID, u.forkQuery), multiverse.UNRESOLVED());
@@ -196,8 +196,9 @@ contract MultiverseZoltarForkTest is MultiverseFixtures {
         // The fee copy funds the child (rate is 1: assets == shares).
         assertEq(child.totalQueryFees, DEFAULT_FEE);
         // The Zoltar-side child carries the same keying.
-        assertEq(zoltar.universes(_childId(3)).forkingOutcomeIndex, 3);
-        assertEq(zoltar.universes(_childId(3)).parentUniverseId, GENESIS_UID);
+        (,, uint256 zoltarForkingOutcome,, uint248 zoltarParent) = zoltar.universes(_childId(3));
+        assertEq(zoltarForkingOutcome, 3);
+        assertEq(zoltarParent, GENESIS_UID);
 
         // Zoltar's rule rejects everything outside {0, 1..3}: the Lituus INVALID sentinel included.
         // TODO: this rule is temporary until Zoltar finalizes the format.
@@ -270,7 +271,7 @@ contract MultiverseZoltarForkTest is MultiverseFixtures {
         // answer through the ancestor walk and answer the second question themselves.
         uint256 zq2 = _createZoltarCategoricalQuestion(2);
         // Zoltar burns the fork threshold from the initiator, so this contract needs child2 REP in hand.
-        MockERC20(address(zoltar.childRepTokens(child2))).mint(address(this), zoltar.getForkThreshold(child2));
+        MockERC20(address(zoltar.getRepToken(child2))).mint(address(this), zoltar.getForkThresholdAttoRep(child2));
         zoltar.forkUniverse(child2, zq2);
         vm.prank(bystander);
         multiverse.mirrorZoltarFork(child2);
@@ -419,9 +420,9 @@ contract MultiverseZoltarForkTest is MultiverseFixtures {
         (,, uint256 openFee,,) = multiverse.queries(openQueryId);
         assertApproxEqAbs(unmigrated, genesisRep.convertToAssets(openFee), 10);
         assertGe(unmigrated, genesisRep.convertToAssets(openFee));
-        uint256 parked = zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID);
-        assertLe(zoltar.splitPerChild(address(multiverse), GENESIS_UID, 2), parked);
-        assertLe(zoltar.splitPerChild(address(multiverse), GENESIS_UID, ZOLTAR_INVALID), parked);
+        uint256 parked = zoltar.getMigrationRepBalanceAttoRep(address(multiverse), GENESIS_UID);
+        assertLe(_childMigrationRepAmount(address(multiverse), GENESIS_UID, 2), parked);
+        assertLe(_childMigrationRepAmount(address(multiverse), GENESIS_UID, ZOLTAR_INVALID), parked);
     }
 
     /* ========================================== STRANDED LINEAGE =========================================== */
@@ -434,7 +435,7 @@ contract MultiverseZoltarForkTest is MultiverseFixtures {
         _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
         uint248 child1 = _childId(1);
         zoltar.deployChild(GENESIS_UID, 1);
-        MockERC20(address(zoltar.childRepTokens(child1))).mint(address(this), zoltar.getForkThreshold(child1));
+        MockERC20(address(zoltar.getRepToken(child1))).mint(address(this), zoltar.getForkThresholdAttoRep(child1));
         zoltar.forkUniverse(child1, _createZoltarCategoricalQuestion(2));
         zoltar.deployChild(child1, 2);
         uint248 grandchild = zoltar.getChildUniverseId(child1, 2);

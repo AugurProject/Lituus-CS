@@ -11,7 +11,7 @@ import { MultiverseFuzzFixtures } from "./Multiverse.fuzz.fixtures.sol";
 ///      claim(). Outcomes alternate and so do the actors, so every stake on the winning outcome
 ///      belongs to one actor and that actor's single claim drains the winner side exactly. The fee
 ///      bound keeps the leading outcome's total (128 times the first stake after MAX_ROUNDS rounds)
-///      below the per-outcome cap of this suite's supply (3200e18 -> cap 32e18), so no stake ever
+///      below the per-outcome cap of this suite's supply (1280e18 -> cap 32e18), so no stake ever
 ///      lands on the cap, and keeps every actor's cumulative stakes within USER_REP_BALANCE.
 ///
 ///      The random-ladder properties spread stakes over A, B, C and INVALID and over four reporters,
@@ -23,7 +23,7 @@ contract MultiverseClaimFuzzTest is MultiverseFuzzFixtures {
     uint256 internal constant MAX_ROUNDS = 8;
     uint256 internal constant MAX_LADDER_FEE = 0.1 ether;
     uint256 internal constant RANDOM_LADDER_STEPS = 12;
-    uint256 internal constant EXTRA_REPORTER_BALANCE = 500 ether;
+    uint256 internal constant EXTRA_REPORTER_BALANCE = 200 ether;
 
     address internal reporterTwo = makeAddr("reporterTwo");
     address internal reporterThree = makeAddr("reporterThree");
@@ -40,7 +40,7 @@ contract MultiverseClaimFuzzTest is MultiverseFuzzFixtures {
             vm.prank(extraReporters[i]);
             genesisRep.approve(address(multiverse), type(uint256).max);
         }
-        assertEq(_capWrep(), 32 * DEFAULT_FEE);
+        assertEq(_capWrep(), _fixtureCap());
 
         reporters.push(user);
         reporters.push(reporter);

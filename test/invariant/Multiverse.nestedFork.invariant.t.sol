@@ -18,11 +18,11 @@ import { UniverseView } from "../utils/UniverseReader.sol";
 ///      inherited ones. The handler does the rest; the genesis-fork suite covers migration, stakes and query
 ///      tokens.
 contract MultiverseNestedForkInvariantTest is MultiverseDeployFixture {
-    uint256 internal constant ACTOR_REP_BALANCE = 1000 ether;
+    uint256 internal constant ACTOR_REP_BALANCE = 400 ether;
     uint256 internal constant ACTOR_COUNT = 3;
     // What each actor wraps into child1 from the Zoltar level: enough for its forking ladder and for tips, and
     // sized so that 0.1% of child1's supply lands just above the tips it inherited.
-    uint256 internal constant CHILD_FUNDING = 1000 ether;
+    uint256 internal constant CHILD_FUNDING = 400 ether;
     // The rounding of the cuts leaves at most a wei per tipped query less one at a fork, on top of the dust the
     // fork inherited: 2 wei in child1 (three queries cut by the genesis fork), 6 in its children (those 2, and
     // five queries cut by child1's fork: the four tracked ones and the forking query).
@@ -35,9 +35,9 @@ contract MultiverseNestedForkInvariantTest is MultiverseDeployFixture {
     uint256 internal heldAtGenesisFork;
     uint256 internal carriedAtGenesisFork;
 
-    /// @dev The actors' balances plus a 200 ether pool remainder, like the functional suites.
+    /// @dev The actors' balances plus an 80 ether pool remainder, like the functional suites.
     function _genesisSupply() internal pure override returns (uint256) {
-        return ACTOR_COUNT * ACTOR_REP_BALANCE + 200 ether;
+        return ACTOR_COUNT * ACTOR_REP_BALANCE + 80 ether;
     }
 
     function setUp() public override {
@@ -85,7 +85,7 @@ contract MultiverseNestedForkInvariantTest is MultiverseDeployFixture {
         for (uint256 i = 0; i < ACTOR_COUNT; ++i) {
             _wrapFromZoltar(child1, actors[i], CHILD_FUNDING);
         }
-        // Both sides of child1's cap are then in reach: about 0.006 REP of new tips take its aggregate above it.
+        // Both sides of child1's cap are then in reach: about 0.005 REP of new tips take its aggregate above it.
         uint256 child1Cap = multiverse.repTokenOf(child1).totalSupply() / MultiverseHelpers.FORK_TIP_CAP_DIVISOR;
         assertGt(child1Cap, carriedAtGenesisFork, "fixture: child1's cap must be above the tips it inherited");
         assertLt(child1Cap - carriedAtGenesisFork, 0.01 ether, "fixture: child1's cap must be just above them");

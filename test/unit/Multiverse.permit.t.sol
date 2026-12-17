@@ -15,8 +15,8 @@ import { PermitSigning } from "../utils/PermitSigning.sol";
 ///         through permitRep, or a Permit2 allowance relayed through permit2, each followed by the action in one
 ///         multicall. The plain approve-then-call path is untouched and still comes first.
 contract MultiversePermitTest is MultiverseFixtures, PermitSigning {
-    uint256 internal constant SIGNER_REP = 100 ether;
-    uint256 internal constant SIGNER_UNDERLYING = 50 ether;
+    uint256 internal constant SIGNER_REP = 40 ether;
+    uint256 internal constant SIGNER_UNDERLYING = 20 ether;
     uint256 internal constant TIP = 5 ether;
 
     address internal signer;

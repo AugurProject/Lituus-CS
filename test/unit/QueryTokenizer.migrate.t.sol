@@ -432,16 +432,16 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
 
     /* ============================================= FORK DONATION ============================================== */
 
-    /// @dev `user` holds three genesis tokens, an open query is tipped 5 wREP and the forking query's ladder
-    ///      stands one report short of the fork. 3,000 wREP are wrapped, so the fork will cap the tips its
-    ///      children carry at 3 wREP and have 2 wREP of excess.
+    /// @dev `user` holds three genesis tokens, an open query is tipped 2 wREP and the forking query's ladder
+    ///      stands one report short of the fork. 1,200 wREP are wrapped, so the fork will cap the tips its
+    ///      children carry at 1.2 wREP and have 0.8 wREP of excess.
     function _mintTipAndLadderToCap() internal returns (uint256 mintCost, uint256 forkQueryId) {
         mintCost = _mintTokens(user, MINTED);
         uint256 openQueryId = _createDefaultQuery();
         vm.prank(bystander);
-        multiverse.tip(GENESIS_UID, openQueryId, 5 ether);
+        multiverse.tip(GENESIS_UID, openQueryId, 2 ether);
         (forkQueryId,) = _createLadderToCap();
-        assertEq(genesisRep.totalSupply(), 3000 ether, "fixture: 3,000 wREP wrapped in the genesis");
+        assertEq(genesisRep.totalSupply(), 1200 ether, "fixture: 1,200 wREP wrapped in the genesis");
     }
 
     /// @dev A fork with more tips than its children may carry donates the excess to the universe's query-token
@@ -451,8 +451,8 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
     ///      migration carries it into one child, counted as a vote like the rest of the pool.
     function test_Fork_DonatesTheExcessTipsToThePool() public {
         (uint256 mintCost, uint256 forkQueryId) = _mintTipAndLadderToCap();
-        uint256 excess = 2 ether;
-        uint256 forkThreshold = zoltar.getForkThreshold(GENESIS_UID);
+        uint256 excess = 0.8 ether;
+        uint256 forkThreshold = zoltar.getForkThresholdAttoRep(GENESIS_UID);
         uint256 heldBeforeTrigger = genesisRep.balanceOf(address(multiverse));
         uint256 triggerStake = multiverse.getNextRequiredStake(GENESIS_UID, forkQueryId, OUTCOME_A);
 
@@ -462,20 +462,20 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
         vm.expectEmit(true, true, true, true, address(genesisRep));
         emit IERC20.Transfer(address(multiverse), address(tokenizer), excess);
         vm.expectEmit(true, true, true, true, address(multiverse));
-        emit Multiverse.TipsCapped(GENESIS_UID, 5 ether, 3 ether, excess);
+        emit Multiverse.TipsCapped(GENESIS_UID, 2 ether, 1.2 ether, excess);
         vm.prank(user);
         multiverse.report(GENESIS_UID, forkQueryId, OUTCOME_A);
 
         // The children carry the capped tips; the genesis record keeps what it held.
-        assertEq(_universe(GENESIS_UID).carriedTips, 3 ether);
-        assertEq(_universe(GENESIS_UID).totalTips, 5 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.2 ether);
+        assertEq(_universe(GENESIS_UID).totalTips, 2 ether);
         assertEq(tokenizer.pooledRep(GENESIS_UID), mintCost + excess);
         assertEq(genesisRep.balanceOf(address(tokenizer)), mintCost + excess);
         // The pot is everything the Multiverse held at the fork less the donation; Zoltar kept its burn on the
         // fork bond, the rest is parked. At rate 1 shares are REP.
         assertEq(
-            zoltar.getMigrationRepBalance(address(multiverse), GENESIS_UID),
-            heldBeforeTrigger + triggerStake - excess - forkThreshold / zoltar.FORK_BURN_DIVISOR()
+            zoltar.getMigrationRepBalanceAttoRep(address(multiverse), GENESIS_UID),
+            heldBeforeTrigger + triggerStake - excess - forkThreshold / zoltar.forkBurnDivisor()
         );
 
         multiverse.spawnChildUniverse(GENESIS_UID, OUTCOME_A);
@@ -483,8 +483,8 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
         childA = _childId(GENESIS_UID, OUTCOME_A);
         childB = _childId(GENESIS_UID, OUTCOME_B);
         // Both children carry the capped tips; neither carries the donation.
-        assertEq(_universe(childA).totalTips, 3 ether);
-        assertEq(_universe(childB).totalTips, 3 ether);
+        assertEq(_universe(childA).totalTips, 1.2 ether);
+        assertEq(_universe(childB).totalTips, 1.2 ether);
 
         // The tokens take the whole pool, donation included, into the one child their holder picks.
         (uint256 migratedRep, uint256 childShares) = _migrateTokens(user, OUTCOME_A, MINTED);
@@ -502,7 +502,7 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
     ///      Here the vault is made to refuse that one transfer.
     function test_Fork_AFailedPushRevertsTheForkAndTheCredit() public {
         (uint256 mintCost, uint256 forkQueryId) = _mintTipAndLadderToCap();
-        uint256 excess = 2 ether;
+        uint256 excess = 0.8 ether;
         vm.mockCallRevert(
             address(genesisRep), abi.encodeCall(IERC20.transfer, (address(tokenizer), excess)), "push refused"
         );
@@ -529,15 +529,15 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
         assertEq(address(tokenizer.token(GENESIS_UID)), address(0));
         uint256 openQueryId = _createDefaultQuery();
         vm.prank(bystander);
-        multiverse.tip(GENESIS_UID, openQueryId, 5 ether);
+        multiverse.tip(GENESIS_UID, openQueryId, 2 ether);
         (uint256 forkQueryId,) = _createLadderToCap();
 
         vm.expectEmit(true, true, true, true, address(multiverse));
-        emit Multiverse.TipsCapped(GENESIS_UID, 5 ether, 3 ether, 0);
+        emit Multiverse.TipsCapped(GENESIS_UID, 2 ether, 1.2 ether, 0);
         vm.prank(user);
         multiverse.report(GENESIS_UID, forkQueryId, OUTCOME_A);
 
-        assertEq(_universe(GENESIS_UID).carriedTips, 3 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.2 ether);
         assertEq(tokenizer.pooledRep(GENESIS_UID), 0);
         assertEq(genesisRep.balanceOf(address(tokenizer)), 0);
     }
@@ -552,16 +552,16 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
 
         uint256 openQueryId = _createDefaultQuery();
         vm.prank(bystander);
-        multiverse.tip(GENESIS_UID, openQueryId, 5 ether);
+        multiverse.tip(GENESIS_UID, openQueryId, 2 ether);
         (uint256 forkQueryId,) = _createLadderToCap();
 
         vm.expectEmit(true, true, true, true, address(multiverse));
-        emit Multiverse.TipsCapped(GENESIS_UID, 5 ether, 3 ether, 0);
+        emit Multiverse.TipsCapped(GENESIS_UID, 2 ether, 1.2 ether, 0);
         vm.prank(user);
         multiverse.report(GENESIS_UID, forkQueryId, OUTCOME_A);
 
-        assertEq(_universe(GENESIS_UID).carriedTips, 3 ether);
-        assertEq(_universe(GENESIS_UID).totalTips, 5 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.2 ether);
+        assertEq(_universe(GENESIS_UID).totalTips, 2 ether);
         assertEq(tokenizer.pooledRep(GENESIS_UID), 0);
         assertEq(genesisRep.balanceOf(address(tokenizer)), 0);
     }
@@ -572,14 +572,14 @@ contract QueryTokenizerMigrateTest is QueryTokenizerFixtures {
     function test_Fork_ATokenMintedJustBeforeTheForkTakesTheWholeExcess() public {
         uint256 openQueryId = _createDefaultQuery();
         vm.prank(bystander);
-        multiverse.tip(GENESIS_UID, openQueryId, 5 ether);
+        multiverse.tip(GENESIS_UID, openQueryId, 2 ether);
         (uint256 forkQueryId,) = _createLadderToCap();
         assertEq(address(tokenizer.token(GENESIS_UID)), address(0));
 
         uint256 mintCost = _mintTokens(challenger, 1);
-        uint256 excess = 2 ether;
+        uint256 excess = 0.8 ether;
         vm.expectEmit(true, true, true, true, address(multiverse));
-        emit Multiverse.TipsCapped(GENESIS_UID, 5 ether, 3 ether, excess);
+        emit Multiverse.TipsCapped(GENESIS_UID, 2 ether, 1.2 ether, excess);
         vm.prank(user);
         multiverse.report(GENESIS_UID, forkQueryId, OUTCOME_A);
         assertEq(tokenizer.pooledRep(GENESIS_UID), mintCost + excess);

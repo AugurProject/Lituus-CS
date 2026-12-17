@@ -6,7 +6,8 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
-import { IZoltar, IZoltarQuestionData } from "./interfaces/IZoltar.sol";
+import { IZoltar } from "zoltar/IZoltar.sol";
+import { ZoltarQuestionData } from "zoltar/ZoltarQuestionData.sol";
 import { ILituusRep } from "./interfaces/ILituusRep.sol";
 import { ITokenDeployer } from "./interfaces/ITokenDeployer.sol";
 import { IReputationToken } from "./interfaces/IReputationToken.sol";
@@ -34,8 +35,6 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     uint16 public constant MAX_QUERY_LENGTH = 2058; // maximum length of a query string
 
     uint256 public constant BURN_DIVIDER = MultiverseHelpers.BURN_DIVIDER;
-    /// @notice Divisor of the universe's REP supply that sets the per-outcome stake cap (1%).
-    uint256 public constant CAP_DIVISOR = 100;
     /// @notice Divisor of the cap that bounds the first stake, so no ladder starts closer than two rounds to it.
     uint256 public constant FIRST_STAKE_CAP_DIVISOR = 4;
 
@@ -46,7 +45,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     uint248 public immutable GENESIS_UNIVERSE_ID;
     IZoltar public immutable ZOLTAR;
     // The ZoltarQuestionData contract is immutable in Zoltar so it can be cached here.
-    IZoltarQuestionData public immutable ZOLTAR_QUESTION_DATA;
+    ZoltarQuestionData public immutable ZOLTAR_QUESTION_DATA;
     IQueryFeeController public immutable QUERY_FEE_CONTROLLER;
     // The QueryTokenizer: the only caller allowed to create queries at a tokenizer-supplied price, and the holder
     // of the query-token pools a fork donates its excess tips to. One immutable contract serves every universe.
@@ -119,7 +118,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         uint96 totalStaked;
         // Number of outcomes whose total has reached `cap`. The second one triggers the fork.
         uint8 noOfOutcomesAtCap;
-        // Per-outcome stake ceiling: 1% of the universe's REP supply, converted to wREP shares (rounded up, see
+        // Per-outcome stake ceiling: half of Zoltar's fork bond, converted to wREP shares (rounded up, see
         // _capShares) and frozen at the first report so the whole ladder is measured against one grid.
         uint96 cap;
         // Forking query only: what Zoltar kept of the fork bond, in wREP shares at the parent's rate. It comes
@@ -280,7 +279,6 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
     error QueryExpired();
     error AppealPeriodOver();
     error InvalidUniverseState();
-    error ZoltarQueryCreationFailed();
     error ZoltarUniverseIsNotForking();
     error ZoltarUniverseAlreadyForking();
     error QueryTooLong();
@@ -336,11 +334,15 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         if (address(QUERY_FEE_CONTROLLER) == address(0)) revert ZeroAddress();
 
         // get the REP token address from the initial universe in Zoltar
-        IReputationToken initialZoltarRepToken = ZOLTAR.getRepToken(_initialZoltarUniverseId);
+        IReputationToken initialZoltarRepToken = IReputationToken(address(ZOLTAR.getRepToken(_initialZoltarUniverseId)));
         // deploy a Lituus REP token that wraps the Zoltar REP token (named after it by the deployer)
         ILituusRep repToken = TOKEN_DEPLOYER.deployLituusRep(address(initialZoltarRepToken), SCALE);
         // wrap() through Permit2 brings the underlying here first and wraps it from this contract.
         IERC20(address(initialZoltarRepToken)).forceApprove(address(repToken), type(uint256).max);
+        // Zoltar can't burn its genesis REP (REPv2): in a fork and in every migration it moves the REP to a burn
+        // address with transferFrom, which needs an allowance. It pulls only from its caller, so only inside
+        // calls this contract makes. Child REP tokens are Zoltar's own and it burns them directly.
+        IERC20(address(initialZoltarRepToken)).forceApprove(address(ZOLTAR), type(uint256).max);
 
         // Lituus universe ids mirror Zoltar universe ids (children already use Zoltar's child ids via
         // getChildUniverseId), so the genesis must be keyed by its Zoltar id.
@@ -420,18 +422,19 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
      *      Takes an already-loaded repToken to avoid a duplicate storage read.
      */
     function _forkThreshold(ILituusRep repToken, uint248 universeId) internal view returns (uint256) {
-        return repToken.convertToShares(ZOLTAR.getForkThreshold(universeId));
+        return repToken.convertToShares(ZOLTAR.getForkThresholdAttoRep(universeId));
     }
 
-    /// @dev The per-outcome stake cap in wREP shares: 1% of the universe's REP supply at the vault's current rate.
-    ///      Read once, at a query's first report, and frozen in `QueryResolution.cap`. Rounded up: two outcomes
-    ///      at the cap are the fork bond Zoltar takes (2% of the supply), and the bond is converted to shares
-    ///      rounded up as well. Rounding the cap down would leave the two caps a wei or two short of the bond
-    ///      whenever the rate is not exactly 1, and the fork could never fire. The cap is a ceiling, not an
-    ///      amount anyone is owed, so the extra wei costs nobody anything. The rate only ever rises, so the bond
-    ///      in shares at fork time is never above what it was when the cap was frozen.
+    /// @dev The per-outcome stake cap in wREP shares: half of Zoltar's fork bond at the vault's current rate.
+    ///      Read once, at a query's first report, and frozen in `QueryResolution.cap`. Two outcomes at the cap
+    ///      are what funds the fork, so the cap follows the bond whatever share of the supply Zoltar sets it
+    ///      to. Rounded up twice, the half and the conversion to shares: two caps then unwrap to at least the
+    ///      bond. Rounded down they would be a wei or two short of an odd bond, or of any bond once the rate is
+    ///      not exactly 1, and the fork could never fire. The cap is a ceiling, not an amount anyone is owed,
+    ///      so the extra wei costs nobody anything. Zoltar's supply only ever falls and the rate only ever
+    ///      rises, so the bond in shares at fork time is never above what it was when the cap was frozen.
     function _capShares(ILituusRep repToken, uint248 universeId) internal view returns (uint256) {
-        return repToken.convertToSharesUp(ZOLTAR.getUniverseTheoreticalSupply(universeId) / CAP_DIVISOR);
+        return repToken.convertToSharesUp(Math.ceilDiv(ZOLTAR.getForkThresholdAttoRep(universeId), 2));
     }
 
     /* ============================================ PERMIT FUNCTIONS ============================================= */
@@ -658,7 +661,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
      *      here or in an ancestor lineage. A query created in another universe is reportable here only
      *      if it was inherited through a fork, i.e. this universe descends from the query's origin.
      *      The first report must fall within REPORTING_PERIOD of the query becoming reportable and freezes the
-     *      per-outcome cap (1% of the REP supply, in wREP shares). Each later report must land within the
+     *      per-outcome cap (half of Zoltar's fork bond, in wREP shares). Each later report must land within the
      *      APPEAL_PERIOD appeal window and contest the latest outcome; its stake brings the outcome to twice the
      *      total of every other outcome, bounded by the cap. When two outcomes reach the cap the query forks.
      * @param universeId The universe to report in.
@@ -711,7 +714,7 @@ contract Multiverse is ReentrancyGuard, PermitSupport, IMultiverse {
         if (totalOutcomeStaked == resolution.cap) {
             uint8 outcomesAtCap = resolution.noOfOutcomesAtCap + 1;
             resolution.noOfOutcomesAtCap = outcomesAtCap;
-            // The second outcome at the cap means two sides each hold 1% of the supply: the query forks.
+            // The second outcome at the cap means two sides together hold Zoltar's fork bond: the query forks.
             if (outcomesAtCap == 2) {
                 ForkLib.forkLituusUniverse(
                     universes,

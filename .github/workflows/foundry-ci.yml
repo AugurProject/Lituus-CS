@@ -13,6 +13,11 @@ jobs:
         with:
           submodules: recursive
 
+      # Zoltar's contracts are not pinned: every run takes the head of its main branch, so a change there that
+      # breaks this repo fails here. The same command reproduces it locally.
+      - name: Update Zoltar to the latest main
+        run: git submodule update --remote lib/AugurForkingLayer
+
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:

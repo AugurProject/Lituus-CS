@@ -26,7 +26,7 @@ contract MultiverseNestedForkHandler is CommonBase, StdCheats, StdUtils {
     // Per-call time-advance ceiling: two of these cross a reporting window.
     uint256 internal constant MAX_TIME_ADVANCE = 2 days;
     // Per-call tip ceiling: about what child1 inherited.
-    uint256 internal constant MAX_TIP = 3 ether;
+    uint256 internal constant MAX_TIP = 1.2 ether;
     // What both sides of child1's forking ladder need at most: an outcome's cap, with room to spare.
     uint256 internal constant LADDER_BALANCE = 70 ether;
     // The grandchild wREP each actor gets at a spawn, wrapped from the Zoltar level, to tip with.
@@ -208,7 +208,7 @@ contract MultiverseNestedForkHandler is CommonBase, StdCheats, StdUtils {
         }
 
         ILituusRep repToken = MULTIVERSE.repTokenOf(grandchild);
-        MockERC20 zoltarRep = MockERC20(address(ZOLTAR.childRepTokens(grandchild)));
+        MockERC20 zoltarRep = MockERC20(address(ZOLTAR.getRepToken(grandchild)));
         for (uint256 a = 0; a < actors.length; ++a) {
             zoltarRep.mint(actors[a], GRANDCHILD_FUNDING);
             vm.startPrank(actors[a]);

@@ -19,8 +19,8 @@ import { MultiverseFixtures } from "./Multiverse.fixtures.sol";
 ///      controller. The funded actors additionally approve the tokenizer on the genesis Lituus REP, since `mint`
 ///      pulls wREP from the caller.
 abstract contract QueryTokenizerFixtures is MultiverseFixtures {
-    // The funded fixture holds 3200 underlying (3 × 1000 wrapped by the actors plus the 200 top-up
-    // that aligns the fee with the cap grid), so MockZoltar's fork threshold is 3200 / 20 = 160 REP.
+    // The funded fixture holds 1280 underlying (3 × 400 wrapped by the actors plus the 80 top-up
+    // that aligns the fee with the cap grid), so MockZoltar's fork threshold is 1280 / 20 = 64 REP.
     // Half of it — the cap on both the tokenizer's mint price and the direct-path query fee — is
     // the single derivation every cap assertion builds on.
     uint256 internal constant HALF_FORK_THRESHOLD = 32 ether;

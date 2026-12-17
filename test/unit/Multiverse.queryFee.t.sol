@@ -386,7 +386,7 @@ contract MultiverseQueryFeeTest is QueryFeeTestHelpers {
     function test_QueryFee_CappedFeeQueryIsReportable() public {
         // A query whose fee was capped to exactly half the fork threshold must accept its first
         // report as an ordinary stake. The first stake is not the fee itself: it is bounded to a
-        // quarter of the per-outcome stake cap (1% of the supply) before rounding, so even a fee
+        // quarter of the per-outcome stake cap (half the fork threshold) before rounding, so even a fee
         // at its cap opens a ladder well below the fork level. Lives here to keep the cap tests
         // self-contained.
         uint256 feeCap = _queryFeeCapWrep();
