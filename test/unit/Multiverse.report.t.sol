@@ -529,7 +529,7 @@ contract MultiverseReportTest is MultiverseFixtures {
         uint256 queryId = _createDefaultQuery();
         address noAllowance = makeAddr("noAllowance");
         // Fund with REP from the genesis pool but do NOT approve the multiverse to spend it.
-        uint256 amount = 100 ether;
+        uint256 amount = 40 ether;
         underlying.transfer(noAllowance, amount);
         vm.startPrank(noAllowance);
         underlying.approve(address(genesisRep), type(uint256).max);
@@ -569,12 +569,12 @@ contract MultiverseReportTest is MultiverseFixtures {
 
     function test_Report_TwoOutcomesAtCapReachTheForkLevel() public {
         // The full ladder: stakes 1, 2, 3, 6, 12, 24 bring B to the cap, and the closing stake of 16
-        // brings A there too. Both sides then hold exactly 1% of the REP supply and the pot is the 2%
-        // that the fork is sized against.
+        // brings A there too. Both sides then hold exactly half of Zoltar's fork bond and the pot is the
+        // bond that the fork is sized against.
         (uint256 queryId, uint256 cap) = _createLadderToCap();
         assertEq(_resolution(queryId).noOfOutcomesAtCap, 1);
-        // Read before the trigger: the fork burns parent REP, lowering the supply the cap was sized against.
-        uint256 supplyAtCap = zoltar.getUniverseTheoreticalSupply(GENESIS_UID);
+        // Read before the trigger: the fork burns parent REP, lowering the supply the bond is derived from.
+        uint256 forkBond = zoltar.getForkThresholdAttoRep(GENESIS_UID);
 
         // The final stake forks the universe inside report() and parks the whole pot, so it is
         // placed raw rather than through the balance-asserting _report fixture.
@@ -587,9 +587,10 @@ contract MultiverseReportTest is MultiverseFixtures {
         assertEq(r.noOfOutcomesAtCap, 2);
         assertEq(r.stakeCount, 7);
 
-        // The pot is exactly two per-outcome caps, i.e. 2% of the universe's REP supply.
+        // The pot is exactly two per-outcome caps, i.e. Zoltar's fork bond (the fixture's supply makes it even,
+        // and the rate is 1).
         assertEq(r.totalStaked, 2 * cap);
-        assertEq(r.totalStaked, 2 * supplyAtCap / 100);
+        assertEq(r.totalStaked, forkBond);
 
         // Two outcomes at the cap means the fork level: the same report forked the universe.
         assertEq(uint8(_universeState(GENESIS_UID)), uint8(Multiverse.UniverseState.Migration));
@@ -638,8 +639,8 @@ contract MultiverseReportTest is MultiverseFixtures {
     //////////////////////////////////////////////////////////////*/
     function test_Report_CapFrozenAtFirstReport() public {
         // The cap is read once, at the first report, and the whole ladder is measured against it. A burn
-        // from any other query raises the vault rate, which lowers what 1% of the REP supply is worth in
-        // shares: the live cap moves, the open ladder does not.
+        // from any other query raises the vault rate, which lowers what half of Zoltar's fork bond is worth
+        // in shares: the live cap moves, the open ladder does not.
         uint256 queryId = _createDefaultQuery();
         _report(user, queryId, OUTCOME_A);
 

@@ -7,7 +7,7 @@ import { TokenDeployer } from "src/TokenDeployer.sol";
 import { Multiverse } from "src/Multiverse.sol";
 import { QueryFeeController } from "src/QueryFeeController.sol";
 import { QueryTokenizer } from "src/QueryTokenizer.sol";
-import { IZoltar } from "src/interfaces/IZoltar.sol";
+import { IZoltar } from "zoltar/IZoltar.sol";
 import { IQueryFeeController } from "src/interfaces/IQueryFeeController.sol";
 import { IMultiverse } from "src/interfaces/IMultiverse.sol";
 import { ITokenDeployer } from "src/interfaces/ITokenDeployer.sol";

@@ -14,7 +14,7 @@ import { MultiverseFixtures } from "./Multiverse.fixtures.sol";
 ///         unreported query, and carrying them through forks.
 contract MultiverseTipsTest is MultiverseFixtures {
     // Small enough to cross every fork in the carry tests whole: a fork caps the tips its children carry at 0.1%
-    // of the universe's wREP (3.1 REP in the genesis here, about 1.1 REP in a child funded with 1,100).
+    // of the universe's wREP (1.24 REP in the genesis here, about 1.1 REP in a child funded with 1,100).
     uint256 internal constant TIP = 0.5 ether;
     uint256 internal constant ANOTHER_TIP = 0.3 ether;
 
@@ -22,7 +22,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
 
     function setUp() public override {
         super.setUp();
-        _fundWithRep(tipper, 100 ether);
+        _fundWithRep(tipper, 40 ether);
     }
 
     /* ================================================ HELPERS ================================================ */
@@ -423,7 +423,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
     function test_Fork_MirroredZoltarForkCarriesTips() public {
         uint256 openQueryId = _createDefaultQuery();
         _tip(GENESIS_UID, tipper, openQueryId, TIP);
-        _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
+        _forkGenesisNatively();
         vm.prank(bystander);
         multiverse.mirrorZoltarFork(GENESIS_UID);
         assertEq(_universe(GENESIS_UID).carriedTips, TIP);
@@ -628,7 +628,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
     ///      Active, so a tip lands. The mirror then parks it with the rest of the pot, and the child carries it.
     function test_Fork_TipBetweenNativeZoltarForkAndMirrorCarries() public {
         uint256 openQueryId = _createDefaultQuery();
-        _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
+        _forkGenesisNatively();
         _tip(GENESIS_UID, tipper, openQueryId, TIP);
         assertEq(_universe(GENESIS_UID).totalTips, TIP);
 
@@ -645,7 +645,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
         uint256 queryId = _createDefaultQuery();
         _tip(GENESIS_UID, tipper, queryId, TIP);
         _warpPastResolverFeeRamp();
-        _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
+        _forkGenesisNatively();
 
         uint256 bystanderBefore = genesisRep.balanceOf(bystander);
         vm.prank(bystander);
@@ -676,14 +676,27 @@ contract MultiverseTipsTest is MultiverseFixtures {
         _escalateToFork(universeId, forkQueryId, user, user);
     }
 
+    /// @dev Forks the genesis natively, at the Zoltar level and outside Lituus. This contract pays Zoltar's bond
+    ///      out of the REP it never wrapped, and funding the tipper left it short of the bond, so `challenger`
+    ///      unwraps the shortfall and hands it over first. That lowers the genesis's wREP supply by as much, and
+    ///      its tip cap with it.
+    function _forkGenesisNatively() internal {
+        uint256 shortfall = zoltar.getForkThresholdAttoRep(GENESIS_UID) - underlying.balanceOf(address(this));
+        vm.startPrank(challenger);
+        multiverse.unwrap(GENESIS_UID, shortfall, 0);
+        underlying.transfer(address(this), shortfall);
+        vm.stopPrank();
+        _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
+    }
+
     /// @dev Forks the genesis and then its outcome-1 child natively, at the Zoltar level, with Lituus seeing
     ///      neither. The lineage can then be replayed here one level at a time (mirror, spawn, mirror, spawn)
     ///      with nobody migrating in between.
     function _forkTwoLevelsNatively() internal returns (uint248 child1) {
-        _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
+        _forkGenesisNatively();
         child1 = _childId(GENESIS_UID, 1);
         zoltar.deployChild(GENESIS_UID, 1);
-        MockERC20(address(zoltar.childRepTokens(child1))).mint(address(this), zoltar.getForkThreshold(child1));
+        MockERC20(address(zoltar.getRepToken(child1))).mint(address(this), zoltar.getForkThresholdAttoRep(child1));
         zoltar.forkUniverse(child1, _createZoltarCategoricalQuestion(2));
     }
 
@@ -712,14 +725,14 @@ contract MultiverseTipsTest is MultiverseFixtures {
     }
 
     /// @dev Tips two genesis queries at 3/2 and 1/2 of the genesis cap, so the pool is twice the cap, forks the
-    ///      genesis (every carried tip is halved) and spawns child1. The genesis holds 3,100 wREP (the three
-    ///      actors' 1,000 each and the tipper's 100), so the cap is 3.1 REP.
+    ///      genesis (every carried tip is halved) and spawns child1. The genesis holds 1,240 wREP (the three
+    ///      actors' 400 each and the tipper's 40), so the cap is 1.24 REP.
     function _tipAndForkGenesis()
         internal
         returns (uint248 child1, uint256 untouchedId, uint256 untouchedTip, uint256 touchedId, uint256 touchedTip)
     {
         uint256 genesisCap = _tipCap(GENESIS_UID);
-        assertEq(genesisCap, 3.1 ether, "fixture: 3,100 wREP wrapped in the genesis");
+        assertEq(genesisCap, 1.24 ether, "fixture: 1,240 wREP wrapped in the genesis");
         untouchedId = _createDefaultQuery();
         touchedId = _createDefaultQuery();
         untouchedTip = genesisCap * 3 / 2;
@@ -850,28 +863,29 @@ contract MultiverseTipsTest is MultiverseFixtures {
 
     /* ======================================= FORK: TIP CAP, ONE FORK ======================================== */
 
-    /// @dev Two open queries tipped 4 and 2 REP against a 3.1 REP cap (3,100 wREP wrapped). The fork keeps 3.1 for
-    ///      its children and each query is cut by 3.1 / 6, rounded down. The fixture's tokenizer has no query
-    ///      tokens, so nothing is donated: the 2.9 REP excess is parked with the pot and no child draws it.
+    /// @dev Two open queries tipped 1.6 and 0.8 REP against a 1.24 REP cap (1,240 wREP wrapped). The fork keeps
+    ///      1.24 for its children and each query is cut by 1.24 / 2.4, rounded down. The fixture's tokenizer has
+    ///      no query tokens, so nothing is donated: the 1.16 REP excess is parked with the pot and no child draws
+    ///      it.
     function test_TipCap_AboveTheCap_EveryTipCutAndExcessLeftParked() public {
         uint256 firstId = _createDefaultQuery();
         uint256 secondId = _createDefaultQuery();
-        _tip(GENESIS_UID, tipper, firstId, 4 ether);
-        _tip(GENESIS_UID, tipper, secondId, 2 ether);
+        _tip(GENESIS_UID, tipper, firstId, 1.6 ether);
+        _tip(GENESIS_UID, tipper, secondId, 0.8 ether);
         (uint256 forkQueryId,) = _createLadderToCap();
-        assertEq(_tipCap(GENESIS_UID), 3.1 ether, "fixture: 3,100 wREP wrapped in the genesis");
+        assertEq(_tipCap(GENESIS_UID), 1.24 ether, "fixture: 1,240 wREP wrapped in the genesis");
 
         vm.expectEmit(true, true, true, true, address(multiverse));
-        emit Multiverse.TipsCapped(GENESIS_UID, 6 ether, 3.1 ether, 0);
+        emit Multiverse.TipsCapped(GENESIS_UID, 2.4 ether, 1.24 ether, 0);
         vm.prank(user);
         multiverse.report(GENESIS_UID, forkQueryId, OUTCOME_A);
         assertEq(uint8(_universeState(GENESIS_UID)), uint8(Multiverse.UniverseState.Migration));
 
-        assertEq(_universe(GENESIS_UID).carriedTips, 3.1 ether);
-        assertEq(_universe(GENESIS_UID).totalTips, 6 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.24 ether);
+        assertEq(_universe(GENESIS_UID).totalTips, 2.4 ether);
         // The records keep the tips as placed: the cut applies where a child reads them.
-        assertEq(_resolution(firstId).tips, 4 ether);
-        assertEq(_resolution(secondId).tips, 2 ether);
+        assertEq(_resolution(firstId).tips, 1.6 ether);
+        assertEq(_resolution(secondId).tips, 0.8 ether);
         // Nothing went to the tokenizer, and the whole pot left the vault, the excess with it.
         assertEq(genesisRep.balanceOf(address(queryTokenizerStub)), 0);
         assertEq(genesisRep.balanceOf(address(multiverse)), 0);
@@ -879,15 +893,16 @@ contract MultiverseTipsTest is MultiverseFixtures {
         uint248[2] memory children = [_spawn(GENESIS_UID, OUTCOME_A), _spawn(GENESIS_UID, OUTCOME_B)];
         uint256[2] memory childOutcomes = [OUTCOME_A, OUTCOME_B];
         for (uint256 i = 0; i < children.length; ++i) {
-            assertEq(_universe(children[i]).totalTips, 3.1 ether);
-            // 4 x 3.1 / 6 and 2 x 3.1 / 6, rounded down: a wei of the pool is owed to nobody.
-            assertEq(multiverse.getTips(children[i], firstId), 2_066_666_666_666_666_666);
-            assertEq(multiverse.getTips(children[i], secondId), 1_033_333_333_333_333_333);
+            assertEq(_universe(children[i]).totalTips, 1.24 ether);
+            // 1.6 x 1.24 / 2.4 and 0.8 x 1.24 / 2.4, rounded down: a wei of the pool is owed to nobody.
+            assertEq(multiverse.getTips(children[i], firstId), 826_666_666_666_666_666);
+            assertEq(multiverse.getTips(children[i], secondId), 413_333_333_333_333_333);
             // The child drew its fee pool (the two open queries' fees) and its capped tip pool from the parked
             // balance, and holds exactly those: the forking query had no tips and its reporters earned no fee
             // share (a same-block ladder). The excess stays parked.
             assertEq(
-                zoltar.splitPerChild(address(multiverse), GENESIS_UID, childOutcomes[i]), 2 * DEFAULT_FEE + 3.1 ether
+                _childMigrationRepAmount(address(multiverse), GENESIS_UID, childOutcomes[i]),
+                2 * DEFAULT_FEE + 1.24 ether
             );
             assertEq(
                 multiverse.repTokenOf(children[i]).balanceOf(address(multiverse)),
@@ -900,11 +915,11 @@ contract MultiverseTipsTest is MultiverseFixtures {
         _warpPastResolverFeeRamp();
         vm.prank(bystander);
         multiverse.resolve(children[0], firstId);
-        assertEq(childRep.balanceOf(bystander), DEFAULT_FEE + 2_066_666_666_666_666_666);
-        assertEq(_universe(children[0]).totalTips, 3.1 ether - 2_066_666_666_666_666_666);
+        assertEq(childRep.balanceOf(bystander), DEFAULT_FEE + 826_666_666_666_666_666);
+        assertEq(_universe(children[0]).totalTips, 1.24 ether - 826_666_666_666_666_666);
     }
 
-    /// @dev Tips an open query `openTip` and the forking query `forkTip` against the 3.1 REP cap, and forks the
+    /// @dev Tips an open query `openTip` and the forking query `forkTip` against the 1.24 REP cap, and forks the
     ///      genesis on the forking query in its creation block, so its reporters earn no fee share.
     function _forkWithTips(uint256 forkTip, uint256 openTip) internal returns (uint256 forkQueryId, uint256 openId) {
         if (openTip != 0) {
@@ -913,32 +928,32 @@ contract MultiverseTipsTest is MultiverseFixtures {
         }
         forkQueryId = _createDefaultQuery();
         _tip(GENESIS_UID, tipper, forkQueryId, forkTip);
-        assertEq(_tipCap(GENESIS_UID), 3.1 ether, "fixture: 3,100 wREP wrapped in the genesis");
+        assertEq(_tipCap(GENESIS_UID), 1.24 ether, "fixture: 1,240 wREP wrapped in the genesis");
         _escalateToFork(GENESIS_UID, forkQueryId, user, challenger);
     }
 
-    /// @dev The forking query's tips are under the same cap as the open queries'. 21 REP on it and 10 REP on an
-    ///      open query make 31 REP, ten times the 3.1 REP cap, so the fork carries a tenth of every tip:
-    ///      - each child pays the forking query's 2.1 REP to the first reporter of its outcome;
-    ///      - the other 1 REP of the 3.1 is the child's pool, exactly the open query's cut tips;
+    /// @dev The forking query's tips are under the same cap as the open queries'. 8.4 REP on it and 4 REP on an
+    ///      open query make 12.4 REP, ten times the 1.24 REP cap, so the fork carries a tenth of every tip:
+    ///      - each child pays the forking query's 0.84 REP to the first reporter of its outcome;
+    ///      - the other 0.4 REP of the 1.24 is the child's pool, exactly the open query's cut tips;
     ///      - a child whose outcome nobody reported pays nobody, keeps the same pool and draws nothing more.
     function test_TipCap_ForkingQueryTipsShareTheCap() public {
         vm.recordLogs();
-        (uint256 forkQueryId, uint256 openQueryId) = _forkWithTips(21 ether, 10 ether);
+        (uint256 forkQueryId, uint256 openQueryId) = _forkWithTips(8.4 ether, 4 ether);
         (uint256 count, uint256 tips, uint256 carried, uint256 donated) = _recordedTipsCapped();
         assertEq(count, 1);
-        assertEq(tips, 31 ether);
-        assertEq(carried, 3.1 ether);
+        assertEq(tips, 12.4 ether);
+        assertEq(carried, 1.24 ether);
         assertEq(donated, 0);
-        assertEq(_universe(GENESIS_UID).totalTips, 31 ether);
-        assertEq(_universe(GENESIS_UID).carriedTips, 3.1 ether);
+        assertEq(_universe(GENESIS_UID).totalTips, 12.4 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.24 ether);
         // The record keeps what was tipped: every spawn cuts it.
-        assertEq(_resolution(forkQueryId).tips, 21 ether);
+        assertEq(_resolution(forkQueryId).tips, 8.4 ether);
 
-        // A tenth of each tip. The child keeps the rest of the 3.1 REP.
-        uint256 forkCut = 2.1 ether;
-        uint256 openCut = 1 ether;
-        uint256 childPool = 1 ether;
+        // A tenth of each tip. The child keeps the rest of the 1.24 REP.
+        uint256 forkCut = 0.84 ether;
+        uint256 openCut = 0.4 ether;
+        uint256 childPool = 0.4 ether;
 
         vm.expectEmit(true, true, true, true, address(multiverse));
         emit Multiverse.ReporterRewardPaid(user, _childId(GENESIS_UID, OUTCOME_A), forkQueryId, 0, forkCut);
@@ -959,41 +974,42 @@ contract MultiverseTipsTest is MultiverseFixtures {
         }
         // At a rate of 1 the draws are the amounts themselves: the fee pool and all the carried tips where the
         // reporter was paid, the fee pool and the child's pool where nobody reported.
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A), DEFAULT_FEE + 3.1 ether);
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A), DEFAULT_FEE + 1.24 ether);
         assertEq(
-            zoltar.splitPerChild(address(multiverse), GENESIS_UID, MultiverseHelpers.INVALID), DEFAULT_FEE + childPool
+            _childMigrationRepAmount(address(multiverse), GENESIS_UID, MultiverseHelpers.INVALID),
+            DEFAULT_FEE + childPool
         );
     }
 
-    /// @dev Only the forking query is tipped, 100 REP: it alone fills the cap. Each reporter gets the whole
-    ///      3.1 REP the fork carries, and no child keeps a pool.
+    /// @dev Only the forking query is tipped, 40 REP: it alone fills the cap. Each reporter gets the whole
+    ///      1.24 REP the fork carries, and no child keeps a pool.
     function test_TipCap_OnlyTheForkingQueryTipped_ItsReporterGetsTheCap() public {
-        (uint256 forkQueryId,) = _forkWithTips(100 ether, 0);
-        assertEq(_universe(GENESIS_UID).totalTips, 100 ether);
-        assertEq(_universe(GENESIS_UID).carriedTips, 3.1 ether);
+        (uint256 forkQueryId,) = _forkWithTips(40 ether, 0);
+        assertEq(_universe(GENESIS_UID).totalTips, 40 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.24 ether);
 
         uint248 childA = _spawn(GENESIS_UID, OUTCOME_A);
         uint248 childInvalid = _spawn(GENESIS_UID, MultiverseHelpers.INVALID);
-        assertEq(multiverse.repTokenOf(childA).balanceOf(user), 3.1 ether);
+        assertEq(multiverse.repTokenOf(childA).balanceOf(user), 1.24 ether);
         assertEq(_universe(childA).totalTips, 0);
         assertEq(_universe(childInvalid).totalTips, 0);
         // Nobody reported INVALID: the child draws nothing of the tips, and with no open query there is no fee
         // pool either.
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, MultiverseHelpers.INVALID), 0);
-        assertEq(_resolution(forkQueryId).tips, 100 ether);
-        // The child draws the whole 3.1 REP the fork carries (reporter tips), and nothing more.
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A), 3.1 ether);
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, MultiverseHelpers.INVALID), 0);
+        assertEq(_resolution(forkQueryId).tips, 40 ether);
+        // The child draws the whole 1.24 REP the fork carries (reporter tips), and nothing more.
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A), 1.24 ether);
     }
 
-    /// @dev The share works both ways: open tips dilute the forking query's. 2 REP on it next to 98 REP on an open
-    ///      query keep 2 x 3.1 / 100 = 0.062 REP for its reporter, and the open query 3.038 REP.
+    /// @dev The share works both ways: open tips dilute the forking query's. 0.8 REP on it next to 39.2 REP on an
+    ///      open query keep 0.8 x 1.24 / 40 = 0.0248 REP for its reporter, and the open query 1.2152 REP.
     function test_TipCap_OpenTipsDiluteTheForkingTip() public {
-        (, uint256 openQueryId) = _forkWithTips(2 ether, 98 ether);
+        (, uint256 openQueryId) = _forkWithTips(0.8 ether, 39.2 ether);
 
         uint248 childA = _spawn(GENESIS_UID, OUTCOME_A);
-        assertEq(multiverse.repTokenOf(childA).balanceOf(user), 0.062 ether);
-        assertEq(_universe(childA).totalTips, 3.038 ether);
-        assertEq(multiverse.getTips(childA, openQueryId), 3.038 ether);
+        assertEq(multiverse.repTokenOf(childA).balanceOf(user), 0.0248 ether);
+        assertEq(_universe(childA).totalTips, 1.2152 ether);
+        assertEq(multiverse.getTips(childA, openQueryId), 1.2152 ether);
     }
 
     /// @dev At a rate off 1, with a ramped fee share, the spawn makes one draw for the fee pool, the carried tips
@@ -1025,7 +1041,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
         uint256 feeShares = _asChildShares(genesisRep, feeShare);
 
         uint248 childA = _spawn(GENESIS_UID, OUTCOME_A);
-        uint256 drawn = zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A);
+        uint256 drawn = _childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A);
         assertEq(drawn, genesisRep.convertToAssetsUp(childFees + carried + feeShares));
         assertLe(
             drawn,
@@ -1049,20 +1065,21 @@ contract MultiverseTipsTest is MultiverseFixtures {
     ///      tip is an open query's.
     function test_TipCap_MirroredForkCapsToo() public {
         uint256 openQueryId = _createDefaultQuery();
-        _tip(GENESIS_UID, tipper, openQueryId, 4 ether);
-        _forkZoltarNatively(_createZoltarCategoricalQuestion(2));
-        assertEq(_tipCap(GENESIS_UID), 3.1 ether, "fixture: 3,100 wREP wrapped in the genesis");
+        _tip(GENESIS_UID, tipper, openQueryId, 1.6 ether);
+        _forkGenesisNatively();
+        // The 1,240 wREP less the 24 that were unwrapped to make up Zoltar's bond.
+        assertEq(_tipCap(GENESIS_UID), 1.216 ether, "fixture: 1,216 wREP wrapped in the genesis");
 
         vm.expectEmit(true, true, true, true, address(multiverse));
-        emit Multiverse.TipsCapped(GENESIS_UID, 4 ether, 3.1 ether, 0);
+        emit Multiverse.TipsCapped(GENESIS_UID, 1.6 ether, 1.216 ether, 0);
         vm.prank(bystander);
         multiverse.mirrorZoltarFork(GENESIS_UID);
-        assertEq(_universe(GENESIS_UID).totalTips, 4 ether);
-        assertEq(_universe(GENESIS_UID).carriedTips, 3.1 ether);
+        assertEq(_universe(GENESIS_UID).totalTips, 1.6 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 1.216 ether);
 
         uint248 child = _spawn(GENESIS_UID, 1);
-        assertEq(_universe(child).totalTips, 3.1 ether);
-        assertEq(multiverse.getTips(child, openQueryId), 3.1 ether);
+        assertEq(_universe(child).totalTips, 1.216 ether);
+        assertEq(multiverse.getTips(child, openQueryId), 1.216 ether);
     }
 
     /* ===================================== FORK: TIP CAP, FRESH CHILD ====================================== */
@@ -1103,19 +1120,19 @@ contract MultiverseTipsTest is MultiverseFixtures {
     ///      wrapping stays open on a forked universe, so the holder wraps back and migrates as usual.
     function test_TipCap_UnwrappingBeforeTheForkLowersTheCap() public {
         uint256 openQueryId = _createDefaultQuery();
-        _tip(GENESIS_UID, tipper, openQueryId, 2.5 ether);
-        assertEq(_tipCap(GENESIS_UID), 3.1 ether, "fixture: 3,100 wREP wrapped in the genesis");
+        _tip(GENESIS_UID, tipper, openQueryId, 1 ether);
+        assertEq(_tipCap(GENESIS_UID), 1.24 ether, "fixture: 1,240 wREP wrapped in the genesis");
 
-        uint256 unwrapped = 900 ether;
+        uint256 unwrapped = 360 ether;
         vm.prank(bystander);
         multiverse.unwrap(GENESIS_UID, unwrapped, 0);
-        assertEq(_tipCap(GENESIS_UID), 2.2 ether);
+        assertEq(_tipCap(GENESIS_UID), 0.88 ether);
         _forkGenesis();
-        assertEq(_universe(GENESIS_UID).totalTips, 2.5 ether);
-        assertEq(_universe(GENESIS_UID).carriedTips, 2.2 ether);
+        assertEq(_universe(GENESIS_UID).totalTips, 1 ether);
+        assertEq(_universe(GENESIS_UID).carriedTips, 0.88 ether);
 
         uint248 child1 = _spawn(GENESIS_UID, OUTCOME_A);
-        assertEq(multiverse.getTips(child1, openQueryId), 2.2 ether);
+        assertEq(multiverse.getTips(child1, openQueryId), 0.88 ether);
 
         vm.startPrank(bystander);
         multiverse.wrap(GENESIS_UID, unwrapped, 0);
@@ -1262,7 +1279,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
         assertGt(rate, 1 ether);
 
         uint256[2] memory ids = [_createDefaultQuery(), _createDefaultQuery()];
-        uint256[2] memory tips = [uint256(1.234_567_890_123_456_789 ether), 0.987_654_321_098_765_432 ether];
+        uint256[2] memory tips = [uint256(0.634_567_890_123_456_789 ether), 0.387_654_321_098_765_432 ether];
         uint256 pool = tips[0] + tips[1];
         assertTrue(mulmod(pool, rate, 1 ether) != 0, "fixture: the pool must not divide evenly at the rate");
         assertTrue(mulmod(pool - 1, rate, 1 ether) != 0, "fixture: nor the pool less a wei");
@@ -1282,7 +1299,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
         // balance: what the two cost in child shares, rounded up, and still within what the pot holds for them.
         uint256 childFees = _asChildShares(genesisRep, 2 * DEFAULT_FEE);
         assertEq(_universe(child1).totalQueryFees, childFees);
-        uint256 drawn = zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A);
+        uint256 drawn = _childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A);
         assertEq(drawn, genesisRep.convertToAssetsUp(childFees + pool - 1));
         assertLe(drawn, genesisRep.convertToAssets(2 * DEFAULT_FEE) + genesisRep.convertToAssets(pool));
 
@@ -1406,7 +1423,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
         // child1: the second query is tipped again, the rate moves again, and its fork is capped too.
         _fundChild(child1, tipper, 100 ether);
         _fundChild(child1, user, 1000 ether);
-        uint256 childTip = 0.777_777_777_777_777_777 ether;
+        uint256 childTip = 0.789_012_345_678_901_234 ether;
         _tip(child1, tipper, ids[1], childTip);
         assertEq(_resolutionIn(child1, ids[1]).tips, owed1[1] + childTip);
         _burnFeeIn(child1);
@@ -1493,7 +1510,8 @@ contract MultiverseTipsTest is MultiverseFixtures {
         assertEq(multiverse.getTips(child1, openQueryId), 0);
         // Only the open query's fee pool was drawn for the child.
         assertEq(
-            zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A), genesisRep.convertToAssets(DEFAULT_FEE)
+            _childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A),
+            genesisRep.convertToAssets(DEFAULT_FEE)
         );
 
         // The query still resolves there: its resolver gets the fee and no tips.
@@ -1522,8 +1540,8 @@ contract MultiverseTipsTest is MultiverseFixtures {
         assertEq(multiverse.repTokenOf(childA).balanceOf(user), 0);
         assertEq(multiverse.repTokenOf(childB).balanceOf(challenger), 0);
         // No other query was open, so nothing at all was drawn for either child.
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A), 0);
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_B), 0);
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A), 0);
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_B), 0);
         assertEq(multiverse.getOutcome(childA, forkQueryId), OUTCOME_A);
         assertEq(multiverse.getOutcome(childB, forkQueryId), OUTCOME_B);
     }
@@ -1541,7 +1559,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
         assertEq(_universe(GENESIS_UID).carriedTips, 1);
 
         uint248 childA = _spawn(GENESIS_UID, OUTCOME_A);
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A), 2);
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A), 2);
         assertEq(multiverse.repTokenOf(childA).balanceOf(user), 1);
     }
 
@@ -1557,7 +1575,7 @@ contract MultiverseTipsTest is MultiverseFixtures {
 
         uint248 childA = _spawn(GENESIS_UID, OUTCOME_A);
         assertEq(multiverse.repTokenOf(childA).balanceOf(user), 1);
-        assertEq(zoltar.splitPerChild(address(multiverse), GENESIS_UID, OUTCOME_A), 1);
+        assertEq(_childMigrationRepAmount(address(multiverse), GENESIS_UID, OUTCOME_A), 1);
         assertEq(multiverse.getOutcome(childA, forkQueryId), OUTCOME_A);
     }
 }

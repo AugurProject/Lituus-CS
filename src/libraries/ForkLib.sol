@@ -4,7 +4,8 @@ pragma solidity ^0.8.35;
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-import { IZoltar, IZoltarQuestionData } from "../interfaces/IZoltar.sol";
+import { IZoltar } from "zoltar/IZoltar.sol";
+import { ZoltarQuestionData } from "zoltar/ZoltarQuestionData.sol";
 import { ILituusRep } from "../interfaces/ILituusRep.sol";
 import { IReputationToken } from "../interfaces/IReputationToken.sol";
 import { ITokenDeployer } from "../interfaces/ITokenDeployer.sol";
@@ -43,7 +44,7 @@ library ForkLib {
         mapping(uint256 queryId => Multiverse.Query) storage queries,
         mapping(uint248 universeId => mapping(uint256 queryId => Multiverse.QueryResolution)) storage queryResolutions,
         IZoltar zoltar,
-        IZoltarQuestionData zoltarQuestionData,
+        ZoltarQuestionData zoltarQuestionData,
         IQueryTokenizer queryTokenizer,
         uint248 universeId,
         uint256 queryId
@@ -57,12 +58,15 @@ library ForkLib {
 
         Multiverse.Query storage query = queries[queryId];
 
-        IZoltarQuestionData.QuestionData memory questionData;
+        ZoltarQuestionData.QuestionData memory questionData;
         questionData.title = _createForkQuestionString(query);
         questionData.description = "";
-        questionData.startTime = block.timestamp - 1 days;
+        // Zoltar keeps a question's times in uint48, like every timestamp here.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint48 forkQuestionTime = uint48(block.timestamp - 1 days);
+        questionData.startTime = forkQuestionTime;
         // in Zoltar: require(block.timestamp >= endTime, 'Question has not ended');
-        questionData.endTime = block.timestamp - 1 days;
+        questionData.endTime = forkQuestionTime;
         questionData.numTicks = 0;
         questionData.displayValueMin = 0;
         questionData.displayValueMax = 0;
@@ -75,8 +79,15 @@ library ForkLib {
         outcomes[0] = "1";
         outcomes[1] = "2";
 
-        uint256 zoltarQueryId = zoltarQuestionData.createQuestion(questionData, outcomes);
-        if (zoltarQueryId == 0) revert Multiverse.ZoltarQueryCreationFailed();
+        // Zoltar keys a question by the hash of its data and refuses to create it twice. Everything above is known
+        // before this tx (the query's text, the block's time, fixed labels), so anyone can create the same
+        // question first, in the same block, and a plain createQuestion would revert the report that forks. A
+        // question with the same id has the same data, so the one that exists is used as it is.
+        // Any errors during question creation in Lituus revert instead of failing silently.
+        uint256 zoltarQueryId = zoltarQuestionData.getQuestionId(questionData, outcomes);
+        if (zoltarQuestionData.questionCreatedTimestamp(zoltarQueryId) == 0) {
+            zoltarQuestionData.createQuestion(questionData, outcomes);
+        }
 
         // The forking query's fee and tips stay in the aggregates. Each child takes the fee out of the fee pool it
         // copies at its spawn and pays the share earned to the first reporter of its own outcome (see
@@ -87,18 +98,18 @@ library ForkLib {
         _capCarriedTips(queryTokenizer, universeId, universe);
 
         // Fork in Zoltar. It burns the fork bond from this contract's REP and credits most of it back to our
-        // migration balance, so the whole pot is unwrapped first. The bond is two caps (2% of the supply) and
-        // the forking query holds exactly that in its two outcomes at the cap (see Multiverse._capShares), with
-        // its fee on top, so the REP in hand always covers it. The threshold is read before the burn lowers the
-        // supply it is derived from.
+        // migration balance, so the whole pot is unwrapped first. The forking query holds two outcomes at the
+        // cap, and each cap is half the bond rounded up (see Multiverse._capShares), so the REP in hand always
+        // covers it, with the fee on top. The threshold is read before the burn lowers the supply it is derived
+        // from.
         ILituusRep repToken = universe.repToken;
         uint256 potAssets = repToken.migrateOut(address(this), repToken.balanceOf(address(this)));
-        uint256 forkThreshold = zoltar.getForkThreshold(universeId);
+        uint256 forkThreshold = zoltar.getForkThresholdAttoRep(universeId);
         zoltar.forkUniverse(universeId, zoltarQueryId);
         // Nothing was parked before the fork, so the balance is what Zoltar credited back. The rest of the bond
         // is gone for good; it comes off the forking query's losing side when the stakes are paid out in the
         // children (see _forkPayout). Share amounts are bounded by the REP max supply, within uint96.
-        uint256 zoltarBurn = forkThreshold - zoltar.getMigrationRepBalance(address(this), universeId);
+        uint256 zoltarBurn = forkThreshold - zoltar.getMigrationRepBalanceAttoRep(address(this), universeId);
         // forge-lint: disable-next-line(unsafe-typecast)
         queryResolutions[universeId][queryId].forkBurn = uint96(repToken.convertToSharesUp(zoltarBurn));
 
@@ -136,7 +147,7 @@ library ForkLib {
         Multiverse.Universe storage universe = MultiverseHelpers._checkUniverseState(universes, universeId);
         if (zoltar.getForkTime(universeId) == 0) revert Multiverse.ZoltarUniverseIsNotForking();
 
-        uint256 zoltarQuestionId = zoltar.universes(universeId).forkQuestionId;
+        (, uint256 zoltarQuestionId,,,) = zoltar.universes(universeId);
 
         Multiverse.Query storage query = queries[queryId];
         // numberOfOutcomes stays 0 (the outcome set is Zoltar's), question stays empty (the title is Zoltar's),
@@ -215,9 +226,10 @@ library ForkLib {
         if (potShares > 0) unwrappedAssets += universe.repToken.migrateOut(address(this), potShares);
         if (unwrappedAssets > 0) zoltar.addRepToMigrationBalance(universeId, unwrappedAssets);
         // Nothing was parked before the fork, so the balance is the pot net of the burn.
+        uint256 parked = zoltar.getMigrationRepBalanceAttoRep(address(this), universeId);
         // Asset amounts are REP amounts within uint128.
         // forge-lint: disable-next-line(unsafe-typecast)
-        universe.unmigratedSupply = uint128(zoltar.getMigrationRepBalance(address(this), universeId) + zoltarBurn);
+        universe.unmigratedSupply = uint128(parked + zoltarBurn);
     }
 
     /**
@@ -317,7 +329,7 @@ library ForkLib {
         mapping(uint256 queryId => Multiverse.Query) storage queries,
         mapping(uint248 universeId => mapping(uint256 queryId => Multiverse.QueryResolution)) storage queryResolutions,
         IZoltar zoltar,
-        IZoltarQuestionData zoltarQuestionData,
+        ZoltarQuestionData zoltarQuestionData,
         ITokenDeployer tokenDeployer,
         uint256 reportingPeriod,
         uint248 universeId,
@@ -398,13 +410,13 @@ library ForkLib {
         // Deploy the Zoltar-side child only if it does not exist yet (a zero rep token means
         // undeployed): Zoltar's deployChild reverts on an already-deployed universe, and anyone may
         // have deployed it directly at the Zoltar level.
-        IReputationToken childUniverseZoltarRepToken = zoltar.getRepToken(childUniverseId);
+        IReputationToken childUniverseZoltarRepToken = IReputationToken(address(zoltar.getRepToken(childUniverseId)));
         if (address(childUniverseZoltarRepToken) == address(0)) {
             zoltar.deployChild(universeId, outcome);
-            childUniverseZoltarRepToken = zoltar.getRepToken(childUniverseId);
+            childUniverseZoltarRepToken = IReputationToken(address(zoltar.getRepToken(childUniverseId)));
         }
         // An undeployed/broken Zoltar child reads threshold 0.
-        if (zoltar.getForkThreshold(childUniverseId) == 0) revert Multiverse.InvalidUniverse();
+        if (zoltar.getForkThresholdAttoRep(childUniverseId) == 0) revert Multiverse.InvalidUniverse();
 
         // Deploy a Lituus REP token that wraps the child's Zoltar REP token.
         // The child vault starts at the parent's rate, final since the parent forked.
@@ -466,7 +478,7 @@ library ForkLib {
         uint256 outcome,
         uint256 assets
     ) private returns (uint256 childShares) {
-        zoltar.splitMigrationRep(universeId, assets, outcome);
+        zoltar.splitMigrationRep(universeId, assets, _single(outcome));
         childShares = childRepToken.wrap(address(this), assets);
     }
 
@@ -546,7 +558,7 @@ library ForkLib {
         //    so this is never more than drawing each part on its own would take: it stays within what the pot
         //    holds for them. The child's vault mints exactly `shares` for it, at any rate: wrapShares pulls the
         //    shares' cost rounded up at the vault's rate, which is `rate`, so the same REP the split drew.
-        zoltar.splitMigrationRep(universeId, LituusRepMath.toAssetsUp(shares, rate), outcome);
+        zoltar.splitMigrationRep(universeId, LituusRepMath.toAssetsUp(shares, rate), _single(outcome));
         childRepToken.wrapShares(address(this), shares);
 
         // 4. The child keeps its parts, and the reporter gets the rest.
@@ -568,6 +580,13 @@ library ForkLib {
     ///      `rate`: shares to REP and back, both rounded down, as a draw of them would mint.
     function _asChildShares(uint256 shares, uint256 rate) private pure returns (uint256) {
         return LituusRepMath.toShares(LituusRepMath.toAssets(shares, rate), rate);
+    }
+
+    /// @dev Zoltar's splitMigrationRep takes a list of outcomes and splits the same amount into each of their
+    ///      children. Every lane here splits into one child, so it passes a list of one.
+    function _single(uint256 outcome) private pure returns (uint256[] memory outcomes) {
+        outcomes = new uint256[](1);
+        outcomes[0] = outcome;
     }
 
     /* =========================================== MIGRATION FUNCTIONS =========================================== */
@@ -597,7 +616,7 @@ library ForkLib {
         uint256 assets = universe.repToken.migrateOut(msg.sender, shares);
         // Route the underlying through Zoltar migration into the child's REP
         zoltar.addRepToMigrationBalance(universeId, assets);
-        zoltar.splitMigrationRep(universeId, assets, outcome);
+        zoltar.splitMigrationRep(universeId, assets, _single(outcome));
         // Wrap it into the child vault (pulls via the spawn-time approval) and credit the caller.
         childShares = childUniverse.repToken.wrap(address(this), assets);
         childUniverse.repToken.safeTransfer(msg.sender, childShares);
@@ -786,7 +805,7 @@ library ForkLib {
     ///      at the cap hold exactly `cap` each and nothing holds more, so their losing side is
     ///      `totalStaked - cap`. A smaller outcome gets the same multiplier instead of the whole of the other
     ///      outcomes, and the rest of its losing side is never drawn from the parked balance. The burn is at
-    ///      most a fifth of the bond, which is two caps, so it never exceeds the losing side.
+    ///      most a fifth of the bond, and the bond is at most two caps, so it never exceeds the losing side.
     function _forkPayout(Multiverse.QueryResolution storage resolution, uint256 amount) private view returns (uint256) {
         uint256 cap = resolution.cap;
         uint256 totalDistributable = resolution.totalStaked - cap - resolution.forkBurn;

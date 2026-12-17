@@ -9,11 +9,12 @@ import { IPermit2 } from "src/interfaces/IPermit2.sol";
 import { Permit2Deployer } from "../utils/Permit2Deployer.sol";
 import { UniverseReader, UniverseView } from "../utils/UniverseReader.sol";
 import { ILituusRep } from "src/interfaces/ILituusRep.sol";
-import { IReputationToken } from "src/interfaces/IReputationToken.sol";
-import { IZoltarQuestionData } from "src/interfaces/IZoltar.sol";
+import { IExternalGenesisReputationToken } from "zoltar/IExternalGenesisReputationToken.sol";
+import { ZoltarQuestionData } from "zoltar/ZoltarQuestionData.sol";
 import { IQueryFeeController } from "src/interfaces/IQueryFeeController.sol";
 import { IQueryTokenizer } from "src/interfaces/IQueryTokenizer.sol";
 import { MockERC20 } from "src/mock/MockERC20.sol";
+import { MockGenesisRepToken } from "src/mock/MockGenesisRepToken.sol";
 import { MockZoltar } from "src/mock/MockZoltar.sol";
 import { MockZoltarQuestionData } from "src/mock/MockZoltarQuestionData.sol";
 import { MockQueryFeeController } from "src/mock/MockQueryFeeController.sol";
@@ -40,7 +41,7 @@ abstract contract MultiverseDeployFixture is Test {
     // Equals DEFAULT_FEE * QueryFeeMirror.floorModifier(multiverse) / SCALE,
     // pinned as a literal so the floor can be asserted without the mirror.
     uint256 internal constant FLOOR_FEE = 9_900_990_099_009_900;
-    uint128 internal constant USER_REP_BALANCE = 1000 ether;
+    uint128 internal constant USER_REP_BALANCE = 400 ether;
     uint8 internal constant DEFAULT_NUMBER_OF_OUTCOMES = 3;
     // Readable outcomes for escalation ping-pong (all valid for the default query).
     uint256 internal constant OUTCOME_A = 1;
@@ -57,6 +58,8 @@ abstract contract MultiverseDeployFixture is Test {
 
     MockERC20 internal underlying;
     MockZoltarQuestionData internal zoltarQuestionData;
+    // The native Zoltar questions created so far, which numbers their titles (see _createZoltarQuestion).
+    uint256 internal nativeZoltarQuestionCount;
     MockZoltar internal zoltar;
     // Set by the default _deployFeeController; suites overriding the hook leave it unset.
     MockQueryFeeController internal feeCtl;
@@ -85,7 +88,7 @@ abstract contract MultiverseDeployFixture is Test {
     /// @dev The genesis universe's fork threshold in wREP shares, derived independently of the
     ///      Multiverse's own conversion (straight through Zoltar + the vault).
     function _forkThresholdWrep() internal view returns (uint256) {
-        return genesisRep.convertToShares(zoltar.getForkThreshold(GENESIS_UID));
+        return genesisRep.convertToShares(zoltar.getForkThresholdAttoRep(GENESIS_UID));
     }
 
     /// @dev The genesis universe's query fee cap: half the wREP fork threshold.
@@ -93,11 +96,17 @@ abstract contract MultiverseDeployFixture is Test {
         return _forkThresholdWrep() / 2;
     }
 
-    /// @dev The genesis universe's per-outcome stake cap in wREP shares (1% of the REP supply), derived
-    ///      independently of the Multiverse's own conversion (straight through Zoltar + the vault).
-    /// @dev The per-outcome cap as the contract derives it: 1% of the supply in shares, rounded up.
+    /// @dev The genesis universe's per-outcome stake cap in wREP shares: half of Zoltar's fork bond, rounded up,
+    ///      in shares rounded up. Derived independently of the Multiverse's own expression (straight through
+    ///      Zoltar + the vault).
     function _capWrep() internal view returns (uint256) {
-        return genesisRep.convertToSharesUp(zoltar.getUniverseTheoreticalSupply(GENESIS_UID) / multiverse.CAP_DIVISOR());
+        return genesisRep.convertToSharesUp((zoltar.getForkThresholdAttoRep(GENESIS_UID) + 1) / 2);
+    }
+
+    /// @dev The per-outcome cap the funded fixtures are sized for: the default fee sits on its grid. A suite
+    ///      on another supply overrides it.
+    function _fixtureCap() internal view virtual returns (uint256) {
+        return 32 * DEFAULT_FEE;
     }
 
     /// @dev The scalar fields of a query's resolution record in the genesis universe, as a struct. The
@@ -148,10 +157,14 @@ abstract contract MultiverseDeployFixture is Test {
     function setUp() public virtual {
         vm.warp(START_TIME);
 
-        underlying = new MockERC20("Underlying", "U");
+        underlying = new MockGenesisRepToken("Underlying", "U");
         underlying.mint(address(this), _genesisSupply());
         zoltarQuestionData = new MockZoltarQuestionData();
-        zoltar = new MockZoltar(IReputationToken(address(underlying)), zoltarQuestionData, GENESIS_UID);
+        zoltar = new MockZoltar(
+            IExternalGenesisReputationToken(address(underlying)),
+            ZoltarQuestionData(address(zoltarQuestionData)),
+            GENESIS_UID
+        );
         // The fee controller, Permit2, the token deployer and whatever a suite adds come first, all CREATEs of
         // this contract, so the Multiverse lands at a known nonce. Nothing in between may call another contract:
         // in isolated test mode (`forge test --isolate`) every call is its own transaction and bumps this
@@ -234,17 +247,33 @@ abstract contract MultiverseDeployFixture is Test {
         return _createZoltarQuestion(new string[](0));
     }
 
+    /// @dev Zoltar keys a question by the hash of its data and refuses to create it twice, so the title is
+    ///      numbered: two calls in one block create two questions.
     function _createZoltarQuestion(string[] memory labels) internal returns (uint256 questionId) {
-        IZoltarQuestionData.QuestionData memory data;
-        data.title = "Native Zoltar question";
-        data.startTime = vm.getBlockTimestamp() - 2 days;
-        data.endTime = vm.getBlockTimestamp() - 1 days;
+        ZoltarQuestionData.QuestionData memory data;
+        data.title = string.concat("Native Zoltar question ", vm.toString(++nativeZoltarQuestionCount));
+        data.startTime = uint48(vm.getBlockTimestamp() - 2 days);
+        data.endTime = uint48(vm.getBlockTimestamp() - 1 days);
         return zoltarQuestionData.createQuestion(data, labels);
     }
 
     /// @dev Forks the genesis natively, at the Zoltar level and outside Lituus, on `questionId`.
+    ///      Zoltar moves the bond out of this contract's genesis REP with transferFrom, so it is approved first.
     function _forkZoltarNatively(uint256 questionId) internal {
+        underlying.approve(address(zoltar), type(uint256).max);
         zoltar.forkUniverse(GENESIS_UID, questionId);
+    }
+
+    /// @dev The REP `migrator` has split from `universeId` into its `outcome` child. Zoltar keeps it per child
+    ///      universe id and answers for a list of children; this asks for the one.
+    function _childMigrationRepAmount(address migrator, uint248 universeId, uint256 outcome)
+        internal
+        view
+        returns (uint256)
+    {
+        uint248[] memory childIds = new uint248[](1);
+        childIds[0] = zoltar.getChildUniverseId(universeId, outcome);
+        return zoltar.getChildMigrationRepAmountsAttoRep(migrator, universeId, childIds)[0];
     }
 
     /// @dev Funding tool (not invoked here): hand out underlying from the genesis pool, wrap into REP,
@@ -261,7 +290,7 @@ abstract contract MultiverseDeployFixture is Test {
     /// @dev Funding tool for a child universe: hand `account` `amount` of the child's Zoltar REP (a migration at
     ///      the Zoltar level, outside Lituus), wrap it into the child's Lituus vault, approve the multiverse.
     function _wrapFromZoltar(uint248 universeId, address account, uint256 amount) internal {
-        MockERC20 zoltarRep = MockERC20(address(zoltar.childRepTokens(universeId)));
+        MockERC20 zoltarRep = MockERC20(address(zoltar.getRepToken(universeId)));
         ILituusRep repToken = multiverse.repTokenOf(universeId);
         zoltarRep.mint(account, amount);
         vm.startPrank(account);
@@ -358,11 +387,12 @@ abstract contract MultiverseDeployFixture is Test {
 ///      actors with enough REP; suites with economic assumptions (stress, spikes) must NOT inherit
 ///      this layer — they extend MultiverseDeployFixture and pin their own economy.
 abstract contract MultiverseFixtures is MultiverseDeployFixture {
-    /// @dev 3200 ether: the three actors' balances plus a 200 ether remainder in the pool, so the per-outcome
-    ///      cap is 32 ether = 2^5 * DEFAULT_FEE: the default fee then sits exactly on the cap grid, the first
-    ///      stake equals the fee, and every ladder amount in these suites is a whole multiple of it.
+    /// @dev 1280 ether: the three actors' balances plus an 80 ether remainder in the pool. Zoltar's fork bond is
+    ///      5% of it, 64 ether, so the per-outcome cap (half the bond) is 32 ether = 2^5 * DEFAULT_FEE: the default
+    ///      fee then sits exactly on the cap grid, the first stake equals the fee, and every ladder amount in these
+    ///      suites is a whole multiple of it.
     function _genesisSupply() internal view virtual override returns (uint256) {
-        return 3 * USER_REP_BALANCE + 200 ether;
+        return 3 * USER_REP_BALANCE + 80 ether;
     }
 
     function setUp() public virtual override {
@@ -371,7 +401,7 @@ abstract contract MultiverseFixtures is MultiverseDeployFixture {
         _fundWithRep(user, USER_REP_BALANCE);
         _fundWithRep(bystander, USER_REP_BALANCE);
         _fundWithRep(challenger, USER_REP_BALANCE);
-        assertEq(_capWrep(), 32 * DEFAULT_FEE, "fixture supply must put the default fee on the cap grid");
+        assertEq(_capWrep(), _fixtureCap(), "fixture supply must put the default fee on the cap grid");
     }
 
     /// @dev Query creation fixture: `user` creates a default query in the genesis universe.

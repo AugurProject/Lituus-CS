@@ -14,7 +14,7 @@ import { PermitSigning } from "../utils/PermitSigning.sol";
 ///         relayed through permitRep, or a Permit2 allowance relayed through permit2, each followed by mint in
 ///         one multicall. The query token itself carries ERC-2612 permits for whoever trades it.
 contract QueryTokenizerPermitTest is QueryTokenizerFixtures, PermitSigning {
-    uint256 internal constant SIGNER_REP = 100 ether;
+    uint256 internal constant SIGNER_REP = 40 ether;
 
     address internal signer;
     uint256 internal signerKey;

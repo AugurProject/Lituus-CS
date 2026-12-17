@@ -19,6 +19,19 @@ If you forgot `--recurse-submodules` on clone:
 git submodule update --init --recursive
 ```
 
+## Zoltar
+
+`IZoltar` and its types come from the Zoltar repo, the submodule `lib/AugurForkingLayer`, and are not pinned:
+CI updates it to the head of Zoltar's `main` on every pull request. Locally it stays at the recorded commit until
+you update it:
+
+```bash
+git submodule update --remote lib/AugurForkingLayer
+```
+
+If Zoltar changed and the build or the tests fail, fix them and commit the fix together with the new submodule
+commit.
+
 ## Common commands
 
 ```bash

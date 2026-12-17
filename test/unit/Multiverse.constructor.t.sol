@@ -6,7 +6,7 @@ import { LituusRep } from "src/LituusRep.sol";
 import { TokenDeployer } from "src/TokenDeployer.sol";
 import { ILituusRep } from "src/interfaces/ILituusRep.sol";
 import { ITokenDeployer } from "src/interfaces/ITokenDeployer.sol";
-import { IZoltar } from "src/interfaces/IZoltar.sol";
+import { IZoltar } from "zoltar/IZoltar.sol";
 import { IQueryFeeController } from "src/interfaces/IQueryFeeController.sol";
 import { IQueryTokenizer } from "src/interfaces/IQueryTokenizer.sol";
 import { MultiverseFixtures } from "./Multiverse.fixtures.sol";
@@ -157,6 +157,13 @@ contract MultiverseConstructorTest is MultiverseFixtures {
         assertEq(tokenDeployer.MULTIVERSE(), address(multiverse));
         assertEq(address(rep.UNDERLYING_TOKEN()), address(underlying));
         assertEq(rep.rate(), multiverse.SCALE());
+    }
+
+    function test_Constructor_ApprovesTheVaultAndZoltarForTheInitialRep() public view {
+        // The vault wraps from the Multiverse. Zoltar can't burn its genesis REP: it moves it to a burn address
+        // with transferFrom, in a fork and in every migration, so it needs an allowance too.
+        assertEq(underlying.allowance(address(multiverse), address(genesisRep)), type(uint256).max);
+        assertEq(underlying.allowance(address(multiverse), address(zoltar)), type(uint256).max);
     }
 
     function test_Constructor_DeploysRepTokenThroughTheDeployer() public {
